@@ -7,6 +7,10 @@ GL's VPN dashboard does for WireGuard and OpenVPN.
 It adds a page to GL's admin panel under **Applications → Tailscale Devices**:
 one switch per device, plus a few global settings.
 
+![Tailscale Devices page in GL's admin panel](docs/screenshot.png)
+
+<sub>Device names and addresses in the screenshot are examples.</sub>
+
 > Unofficial community project. Not affiliated with or endorsed by GL.iNet or
 > Tailscale.
 
