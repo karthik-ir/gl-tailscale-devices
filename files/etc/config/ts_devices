@@ -1,0 +1,20 @@
+
+config global 'global'
+	# 1 = plugin active, 0 = plugin removes all of its rules (router behaves as stock)
+	option enabled '1'
+	# Policy for devices without an explicit entry below: 'tailscale' or 'direct'.
+	# 'tailscale' keeps today's behaviour (every device uses the exit node).
+	option default_policy 'tailscale'
+	# Devices set to 'direct' may still reach tailnet peers / subnet routes (1) or not (0)
+	option tailnet_access '1'
+	# 1 = router's own traffic (incl. DNS upstream) bypasses the exit node
+	option router_direct '0'
+	# 1 = block 'tailscale' devices when the exit node route is gone (only if an exit node is set)
+	option killswitch '0'
+	option lan_dev 'br-lan'
+
+# One section per device with an explicit choice, e.g.
+# config device 'm_aabbccddeeff'
+#	option mac 'AA:BB:CC:DD:EE:FF'
+#	option name 'MacBook'
+#	option policy 'direct'

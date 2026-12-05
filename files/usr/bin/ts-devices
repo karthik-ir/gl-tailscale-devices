@@ -1,0 +1,386 @@
+#!/bin/sh
+# ts-devices - per-device Tailscale exit-node toggle for GL.iNet (OpenWrt) routers.
+#
+# Isolation contract: this script never edits GL or Tailscale configuration.
+# It owns exactly:
+#   - uci config      /etc/config/ts_devices
+#   - nft table       inet ts_devices
+#   - ip -4 rules     prefs 5261 5262 5263 5264 5280
+#   - runtime files   /var/run/ts-devices/*
+#
+# How it works: packets entering from the LAN bridge get a mark bit per device
+# (0x01000000 = direct, 0x02000000 = tailscale). Rules placed just before
+# Tailscale's own "lookup 52" rule (pref 5270) send 'direct' devices on to GL's
+# policy rules (goto 6000), so they behave as if Tailscale had no exit node.
+
+PKG=ts-devices
+CONF=ts_devices
+NFT_TABLE=ts_devices
+TS_TABLE=52
+GL_ANCHOR=6000
+P_TAILNET=5261
+P_BYPASS=5262
+P_RTR_TAILNET=5263
+P_RTR=5264
+P_KILL=5280
+OUR_PREFS="$P_TAILNET $P_BYPASS $P_RTR_TAILNET $P_RTR $P_KILL"
+M_DIRECT=0x01000000
+M_TS=0x02000000
+M_KEEP=0xfcffffff
+RUN_DIR=/var/run/ts-devices
+STATE=$RUN_DIR/state
+LOCK=/var/lock/ts-devices.lock
+
+QUIET=
+FILES="/usr/bin/ts-devices /etc/init.d/ts-devices /etc/config/ts_devices /lib/upgrade/keep.d/ts-devices
+/usr/lib/oui-httpd/rpc/ts-devices /usr/share/oui/menu.d/tsdevices.json /www/views/gl-sdk4-ui-tsdevices.common.js.gz"
+
+log() { logger -t "$PKG" "$*"; [ -n "$QUIET" ] || echo "$*"; }
+die() { logger -t "$PKG" "error: $*"; echo "error: $*" >&2; exit 1; }
+
+cfg() { v=$(uci -q get "$CONF.global.$1") && [ -n "$v" ] && echo "$v" || echo "$2"; }
+
+valid_mac() { echo "$1" | grep -qiE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'; }
+lower() { echo "$1" | tr 'A-F' 'a-f'; }
+upper() { echo "$1" | tr 'a-f' 'A-F'; }
+sect_of() { echo "m_$(lower "$1" | tr -d ':')"; }
+
+lan_dev() {
+	d=$(cfg lan_dev br-lan)
+	echo "$d" | grep -qE '^[A-Za-z0-9_.-]{1,15}$' || die "invalid lan_dev '$d'"
+	echo "$d"
+}
+
+with_lock() {
+	mkdir -p "$RUN_DIR"
+	exec 9>"$LOCK"
+	# busybox flock has no -w; retry non-blocking for up to 30s
+	i=0
+	until flock -n 9; do
+		i=$((i + 1))
+		[ $i -ge 60 ] && die "could not get lock $LOCK"
+		usleep 500000 2>/dev/null || sleep 1
+	done
+	"$@"
+}
+
+# ---------------------------------------------------------------- config read
+ON_LIST=""; OFF_LIST=""
+_collect() {
+	local mac policy
+	config_get mac "$1" mac
+	config_get policy "$1" policy
+	valid_mac "$mac" || { logger -t "$PKG" "skipping section $1: bad mac '$mac'"; return; }
+	mac=$(lower "$mac")
+	case "$policy" in
+		tailscale) ON_LIST="$ON_LIST $mac" ;;
+		direct) OFF_LIST="$OFF_LIST $mac" ;;
+		*) logger -t "$PKG" "skipping section $1: bad policy '$policy'" ;;
+	esac
+}
+load_devices() {
+	. /lib/functions.sh
+	ON_LIST=""; OFF_LIST=""
+	config_load "$CONF"
+	config_foreach _collect device
+}
+
+# Effective policy of a MAC (lowercase): tailscale|direct
+policy_of() {
+	case " $OFF_LIST " in *" $1 "*) echo direct; return ;; esac
+	case " $ON_LIST " in *" $1 "*) echo tailscale; return ;; esac
+	[ "$(cfg default_policy tailscale)" = direct ] && echo direct || echo tailscale
+}
+
+exit_node_set() {
+	[ "$(uci -q get tailscale.settings.enabled)" = 1 ] && [ -n "$(uci -q get tailscale.settings.exit_node_ip)" ]
+}
+anchor_present() { ip -4 rule show pref $GL_ANCHOR 2>/dev/null | grep -q .; }
+ts_rule_pref() { ip -4 rule | awk -F: '$2 ~ /^[[:space:]]*from all lookup '$TS_TABLE'[[:space:]]*$/ {print $1; exit}'; }
+
+# ---------------------------------------------------------------- nftables
+nft_elems() { echo "$1" | sed 's/^ *//; s/ *$//; s/  */, /g'; }
+
+write_nft() {
+	local lan def f
+	lan=$(lan_dev)
+	[ "$(cfg default_policy tailscale)" = direct ] && def=$M_DIRECT || def=$M_TS
+	f=$RUN_DIR/rules.nft
+	{
+		# create-then-delete makes the load atomic and idempotent
+		echo "table inet $NFT_TABLE"
+		echo "delete table inet $NFT_TABLE"
+		echo "table inet $NFT_TABLE {"
+		echo "	set direct_macs {"
+		echo "		type ether_addr"
+		[ -n "${OFF_LIST# }" ] && echo "		elements = { $(nft_elems "$OFF_LIST") }"
+		echo "	}"
+		echo "	set tailscale_macs {"
+		echo "		type ether_addr"
+		[ -n "${ON_LIST# }" ] && echo "		elements = { $(nft_elems "$ON_LIST") }"
+		echo "	}"
+		echo "	chain prerouting {"
+		echo "		type filter hook prerouting priority mangle + 5; policy accept;"
+		echo "		iifname != \"$lan\" return"
+		echo "		meta nfproto != ipv4 return"
+		echo "		ether saddr @direct_macs counter meta mark set meta mark & $M_KEEP | $M_DIRECT return"
+		echo "		ether saddr @tailscale_macs counter meta mark set meta mark & $M_KEEP | $M_TS return"
+		echo "		counter meta mark set meta mark & $M_KEEP | $def"
+		echo "	}"
+		echo "	chain forward {"
+		echo "		type filter hook forward priority filter - 5; policy accept;"
+		[ "$(cfg tailnet_access 1)" = 0 ] && \
+		echo "		oifname \"tailscale0\" meta mark & $M_DIRECT == $M_DIRECT counter drop comment \"direct devices: no tailnet\""
+		echo "	}"
+		echo "}"
+	} > "$f"
+	nft -f "$f" || die "nft failed to load $f"
+}
+
+# ---------------------------------------------------------------- ip rules
+del_rules() {
+	for p in $OUR_PREFS; do
+		while ip -4 rule del pref "$p" 2>/dev/null; do :; done
+	done
+}
+
+add_rules() {
+	local bypass
+	if anchor_present; then
+		bypass="goto $GL_ANCHOR"
+	else
+		bypass="lookup main"
+		log "warning: GL policy rule $GL_ANCHOR missing, direct devices use 'lookup main'"
+	fi
+	# Always route tailnet destinations of direct devices to tailscale0, so they
+	# never leak to the WAN; with tailnet_access=0 the nft forward chain drops them.
+	ip -4 rule add pref $P_TAILNET fwmark $M_DIRECT/$M_DIRECT lookup $TS_TABLE suppress_prefixlength 0
+	ip -4 rule add pref $P_BYPASS fwmark $M_DIRECT/$M_DIRECT $bypass
+	if [ "$(cfg router_direct 0)" = 1 ]; then
+		ip -4 rule add pref $P_RTR_TAILNET iif lo lookup $TS_TABLE suppress_prefixlength 0
+		ip -4 rule add pref $P_RTR iif lo $bypass
+	fi
+	if [ "$(cfg killswitch 0)" = 1 ]; then
+		if exit_node_set; then
+			ip -4 rule add pref $P_KILL fwmark $M_TS/$M_TS unreachable
+		else
+			log "kill switch requested but no exit node is set; not enabling it"
+		fi
+	fi
+}
+
+# ---------------------------------------------------------------- conntrack
+# Flush connections of devices whose effective policy changed, so their
+# existing flows re-route (and re-NAT) immediately.
+# $1 = "off" when the plugin is being disabled (everything back to tailscale)
+flush_changed() {
+	local mode=$1 lan old_def new_def tmp ip mac new old n=0
+	lan=$(lan_dev)
+	old_def=tailscale
+	[ -f "$STATE" ] && old_def=$(sed -n 's/^#default //p' "$STATE")
+	[ -n "$old_def" ] || old_def=tailscale
+	tmp=$STATE.new
+	if [ "$mode" = off ]; then new_def=tailscale; else new_def=$(cfg default_policy tailscale); fi
+	echo "#default $new_def" > "$tmp"
+	ip -4 neigh show dev "$lan" 2>/dev/null | awk '$2=="lladdr"{print $1, $3}' | \
+	while read -r ip mac; do
+		mac=$(lower "$mac")
+		if [ "$mode" = off ]; then new=tailscale; else new=$(policy_of "$mac"); fi
+		echo "$mac $new" >> "$tmp"
+		old=$(awk -v m="$mac" '$1==m{print $2; exit}' "$STATE" 2>/dev/null)
+		[ -n "$old" ] || old=$old_def
+		if [ "$old" != "$new" ]; then
+			conntrack -D -s "$ip" >/dev/null 2>&1
+			log "$mac ($ip): $old -> $new, connections reset"
+		fi
+	done
+	mv "$tmp" "$STATE"
+}
+
+# ---------------------------------------------------------------- actions
+do_apply() {
+	if [ "$(cfg enabled 0)" != 1 ]; then
+		do_clear
+		return
+	fi
+	load_devices
+	write_nft
+	del_rules
+	add_rules
+	flush_changed on
+	log "applied (default=$(cfg default_policy tailscale), direct:${OFF_LIST:- none}, tailscale:${ON_LIST:- none})"
+}
+
+do_clear() {
+	load_devices
+	del_rules
+	nft delete table inet $NFT_TABLE 2>/dev/null
+	[ -f "$STATE" ] && flush_changed off
+	rm -rf "$RUN_DIR"
+	log "cleared: all ts-devices rules removed"
+}
+
+cmd_set() {
+	local mac=$1 policy=$2 name=$3 s
+	valid_mac "$mac" || die "invalid MAC '$mac'"
+	s=$(sect_of "$mac")
+	case "$policy" in
+		tailscale|on) policy=tailscale ;;
+		direct|off) policy=direct ;;
+		default)
+			uci -q delete "$CONF.$s"
+			uci commit "$CONF"
+			with_lock do_apply
+			return ;;
+		*) die "policy must be tailscale|direct|default" ;;
+	esac
+	name=$(printf '%s' "$name" | tr -cd 'A-Za-z0-9 ._()-' | cut -c1-48)
+	uci set "$CONF.$s=device"
+	uci set "$CONF.$s.mac=$(upper "$mac")"
+	uci set "$CONF.$s.policy=$policy"
+	[ -n "$name" ] && uci set "$CONF.$s.name=$name"
+	uci commit "$CONF"
+	with_lock do_apply
+}
+
+# option <key> <value> [<key> <value> ...]  - validates all pairs, then applies once
+cmd_option() {
+	[ $# -ge 2 ] && [ $(($# % 2)) -eq 0 ] || set -- invalid
+	local args="$*"
+	while [ $# -gt 0 ]; do
+		case "$1:$2" in
+			default_policy:tailscale|default_policy:direct) ;;
+			enabled:[01]|tailnet_access:[01]|router_direct:[01]|killswitch:[01]) ;;
+			*) die "usage: $PKG option <enabled|tailnet_access|router_direct|killswitch> <0|1> | default_policy <tailscale|direct> [...]" ;;
+		esac
+		shift 2
+	done
+	set -- $args
+	while [ $# -gt 0 ]; do
+		uci set "$CONF.global.$1=$2"
+		shift 2
+	done
+	uci commit "$CONF"
+	with_lock do_apply
+}
+
+ok() { printf '  [%s] %s\n' "$1" "$2"; }
+
+cmd_status() {
+	local lan tsp en online clients
+	lan=$(lan_dev)
+	load_devices
+	echo "Settings"
+	echo "  enabled:          $(cfg enabled 0)"
+	echo "  default policy:   $(cfg default_policy tailscale)"
+	echo "  tailnet access:   $(cfg tailnet_access 1) (for direct devices)"
+	echo "  router direct:    $(cfg router_direct 0)"
+	echo "  kill switch:      $(cfg killswitch 0)"
+	echo "Health"
+	if nft list table inet $NFT_TABLE >/dev/null 2>&1; then ok ok "nft table inet $NFT_TABLE loaded"; else ok "--" "nft table inet $NFT_TABLE not loaded"; fi
+	for p in $OUR_PREFS; do
+		r=$(ip -4 rule show pref "$p")
+		[ -n "$r" ] && ok ok "rule $r"
+	done
+	tsp=$(ts_rule_pref)
+	if [ -z "$tsp" ]; then
+		ok "!!" "tailscale 'lookup $TS_TABLE' rule not found (tailscale down or no exit node)"
+	elif [ "$tsp" -gt $P_BYPASS ] && { [ "$(cfg router_direct 0)" != 1 ] || [ "$tsp" -gt $P_RTR ]; }; then
+		ok ok "tailscale rule pref $tsp comes after ours"
+	else
+		ok "!!" "tailscale rule pref $tsp is not after ours ($P_BYPASS) - toggles ineffective"
+	fi
+	if anchor_present; then ok ok "GL policy rule $GL_ANCHOR present (direct devices use goto $GL_ANCHOR)"; else ok "!!" "GL policy rule $GL_ANCHOR missing (direct devices use lookup main)"; fi
+	en=$(uci -q get tailscale.settings.exit_node_ip)
+	if [ "$(uci -q get tailscale.settings.enabled)" != 1 ]; then
+		ok "--" "Tailscale is turned off on GL's Tailscale page: every device uses the regular internet"
+	elif [ -z "$en" ]; then
+		ok "--" "no exit node set on GL's Tailscale page: 'tailscale' devices use the regular internet"
+	elif ! pidof tailscaled >/dev/null; then
+		ok "!!" "tailscaled is not running: 'tailscale' devices use the regular internet for now"
+	else
+		# tailscaled can be slow to answer while reconnecting; don't call that "offline"
+		js=$(timeout 8 tailscale status --json 2>/dev/null)
+		online=$(echo "$js" | jsonfilter -e '@.ExitNodeStatus.Online' 2>/dev/null)
+		if [ -z "$js" ]; then ok "??" "couldn't read tailscale status (busy?); routing rules unaffected"
+		elif [ "$online" = true ]; then ok ok "exit node $en online"
+		else ok "!!" "exit node $en offline: 'tailscale' devices have no internet until it returns"
+		fi
+	fi
+	echo "Devices (ARP neighbours on $lan, plus configured)"
+	clients=$RUN_DIR/clients.json
+	mkdir -p "$RUN_DIR"
+	ubus call gl-clients list > "$clients" 2>/dev/null
+	# Names given in GL's UI (read-only): Clients-page renames, then named
+	# DHCP reservations. "MAC name" per line; the first match wins.
+	renamed=$RUN_DIR/names
+	: > "$renamed"
+	i=0
+	while m=$(uci -q get "gl-client.@client[$i].mac"); do
+		a=$(uci -q get "gl-client.@client[$i].alias")
+		[ -n "$a" ] && echo "$(upper "$m") $a" >> "$renamed"
+		i=$((i + 1))
+	done
+	i=0
+	while uci -q get "dhcp.@host[$i]" >/dev/null; do
+		a=$(uci -q get "dhcp.@host[$i].name")
+		[ -n "$a" ] && for m in $(uci -q get "dhcp.@host[$i].mac"); do
+			echo "$(upper "$m") $a" >> "$renamed"
+		done
+		i=$((i + 1))
+	done
+	printf '  %-17s  %-15s  %-9s  %-9s  %s\n' MAC IP POLICY SOURCE NAME
+	{
+		ip -4 neigh show dev "$lan" 2>/dev/null | awk '$2=="lladdr"{print $3, $1}'
+		for m in $ON_LIST $OFF_LIST; do echo "$m -"; done
+	} | awk '{m=tolower($1); if(!(m in s)){s[m]=$2; o[++n]=m} else if(s[m]=="-") s[m]=$2} END{for(i=1;i<=n;i++) print o[i], s[o[i]]}' | \
+	while read -r mac ip; do
+		pol=$(policy_of "$mac")
+		src=default
+		case " $ON_LIST $OFF_LIST " in *" $mac "*) src=explicit ;; esac
+		name=$(awk -v m="$(upper "$mac")" '$1 == m { sub(/^[^ ]+ /, ""); print; exit }' "$renamed")
+		[ -n "$name" ] || name=$(jsonfilter -i "$clients" -e "@.clients['$(upper "$mac")'].name" 2>/dev/null)
+		[ -n "$name" ] || name=$(uci -q get "$CONF.$(sect_of "$mac").name")
+		printf '  %-17s  %-15s  %-9s  %-9s  %s\n' "$(upper "$mac")" "$ip" "$pol" "$src" "$name"
+	done
+}
+
+cmd_uninstall() {
+	/etc/init.d/ts-devices disable 2>/dev/null
+	with_lock do_clear
+	had_rpc=; [ -f /usr/lib/oui-httpd/rpc/ts-devices ] && had_rpc=1
+	for f in $FILES; do rm -f "$f"; done
+	rm -f "$LOCK"
+	# oui-httpd caches loaded RPC modules per nginx worker; drop the cached copy
+	# (GL's nginx init has no reload_service; SIGHUP the master = graceful reload)
+	if [ -n "$had_rpc" ]; then
+		pid=$(ubus call service list '{"name":"nginx"}' | jsonfilter -e '@.nginx.instances.*.pid' | head -n1)
+		[ -n "$pid" ] && kill -HUP "$pid"
+	fi
+	echo "uninstalled: removed $(echo $FILES | wc -w) paths (if present), rules and nft table"
+}
+
+usage() {
+	cat <<EOF
+usage: $PKG <command>
+  apply                         (re)apply rules from /etc/config/$CONF
+  clear                         remove all rules (router behaves as stock)
+  status                        settings, health checks and per-device policy
+  set <MAC> tailscale|direct|default [name]
+                                choose a device's policy (default = follow default_policy)
+  option <key> <value>          enabled|tailnet_access|router_direct|killswitch 0|1,
+                                default_policy tailscale|direct
+  uninstall                     clear rules and delete every file of this plugin
+EOF
+}
+
+[ "$1" = "-q" ] && { QUIET=1; shift; }
+case "$1" in
+	apply) with_lock do_apply ;;
+	clear) with_lock do_clear ;;
+	status) cmd_status ;;
+	set) shift; cmd_set "$@" ;;
+	option) shift; cmd_option "$@" ;;
+	uninstall) cmd_uninstall ;;
+	*) usage; exit 1 ;;
+esac

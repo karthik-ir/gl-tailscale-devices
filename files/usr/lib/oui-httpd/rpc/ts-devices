@@ -1,0 +1,413 @@
+--[[
+    @object-name: ts-devices
+    @object-desc: Per-device Tailscale exit node policy (ts-devices plugin)
+
+    Reads state directly (uci, ip rule, nft, tailscale, gl-clients). Every
+    change goes through /usr/bin/ts-devices, spawned with an argv array (no
+    shell), so the CLI stays the single place that applies rules.
+--]]
+
+local uci = require "uci"
+local cjson = require "cjson"
+local rpc = require "oui.rpc"
+
+local M = {}
+
+local CLI = "/usr/bin/ts-devices"
+local CONF = "ts_devices"
+local TS_TABLE = "52"
+local GL_ANCHOR = 6000
+local P_BYPASS, P_RTR = 5262, 5264
+local OUR_PREFS = { 5261, 5262, 5263, 5264, 5280 }
+local BOOL_KEYS = { enabled = true, tailnet_access = true, router_direct = true, killswitch = true }
+local POLICIES = { tailscale = true, direct = true }
+
+-- Run argv and return ok(bool), combined output, exit status.
+--
+-- GL replaces ngx.pipe with a shim (/usr/share/gl-ngx/oui-init.lua) that
+-- forwards the command to a root helper and only returns its output: no exit
+-- status, no set_timeouts(). So the exit status is appended by a tiny sh
+-- wrapper. Arguments stay separate argv entries ("$@"), never shell text.
+local RC_MARK = "__ts_devices_rc="
+local function run(argv, timeout_ms)
+    local wrapped = { "/bin/sh", "-c", '"$@"; echo "' .. RC_MARK .. '$?"', "sh" }
+    for _, a in ipairs(argv) do wrapped[#wrapped + 1] = a end
+
+    local proc, err = ngx.pipe.spawn(wrapped, {
+        merge_stderr = true,
+        stdout_read_timeout = timeout_ms or 5000,
+    })
+    if not proc then
+        ngx.log(ngx.ERR, "ts-devices: spawn ", argv[1], " failed: ", tostring(err))
+        return false, err or "spawn failed", -1
+    end
+
+    local out = proc:stdout_read_all() or ""
+    local body, rc = out:match("^(.-)\n?" .. RC_MARK .. "(%d+)%s*$")
+    if not rc then
+        ngx.log(ngx.ERR, "ts-devices: ", argv[1], " gave no exit status (timeout?)")
+        return false, out, -1
+    end
+    rc = tonumber(rc)
+    return rc == 0, body, rc
+end
+
+local function trim(s)
+    return (s or ""):gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function valid_mac(mac)
+    return type(mac) == "string" and mac:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") ~= nil
+end
+
+local function ip2int(ip)
+    local a, b, c, d = (ip or ""):match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    if not a then return nil end
+    return ((tonumber(a) * 256 + tonumber(b)) * 256 + tonumber(c)) * 256 + tonumber(d)
+end
+
+local function lan_matcher(c)
+    local ip = ip2int(c:get("network", "lan", "ipaddr"))
+    local mask = ip2int(c:get("network", "lan", "netmask") or "255.255.255.0")
+    if not ip or not mask then
+        return function() return true end
+    end
+    local block = 4294967296 - mask
+    local net = ip - ip % block
+    return function(addr)
+        local n = ip2int(addr)
+        return n ~= nil and n - n % block == net
+    end
+end
+
+-- Names the user gave devices in GL's own UI, read-only: the Clients page
+-- rename (gl-client alias) first, then the name of a DHCP reservation.
+-- Devices often announce no hostname, so these are usually the only name.
+local function gl_names(c)
+    local names = {}
+    local function put(mac, name)
+        if valid_mac(mac) and type(name) == "string" and name ~= "" then
+            mac = mac:upper()
+            if not names[mac] then names[mac] = name end
+        end
+    end
+    c:foreach("gl-client", "client", function(s) put(s.mac, s.alias) end)
+    c:foreach("dhcp", "host", function(s)
+        -- a reservation may list several MACs, as a uci list or one string
+        local macs = s.mac
+        if type(macs) == "string" then
+            local t = {}
+            for m in macs:gmatch("%S+") do t[#t + 1] = m end
+            macs = t
+        end
+        if type(macs) == "table" then
+            for _, m in ipairs(macs) do put(m, s.name) end
+        end
+    end)
+    return names
+end
+
+-- Returns the decoded status, or nil plus a reason: "not_running" | "no_answer".
+-- tailscaled can be slow to answer while it is (re)connecting, so allow 8s and
+-- never treat a missing answer as "exit node offline".
+local function tailscale_status()
+    local running = run({ "/bin/pidof", "tailscaled" })
+    if not running then return nil, "not_running" end
+    local ok, out = run({ "/usr/bin/timeout", "8", "/usr/sbin/tailscale", "status", "--json" }, 10000)
+    if ok and out ~= "" then
+        local okj, st = pcall(cjson.decode, out)
+        if okj and type(st) == "table" then return st end
+    end
+    return nil, "no_answer"
+end
+
+--[[
+    @method-type: call
+    @method-name: get_status
+    @method-desc: Plugin settings plus health of the routing rules and exit node
+
+    @out bool    enabled         Plugin active
+    @out string  default_policy  Policy of devices without an entry [tailscale, direct]
+    @out bool    tailnet_access  Direct devices may reach tailnet peers/subnets
+    @out bool    router_direct   Router's own traffic bypasses the exit node
+    @out bool    killswitch      Block tailscale devices if the exit node route is gone
+    @out bool    healthy         All checks passed
+    @out object  health          Individual checks
+    @out array   warnings        Human readable problems
+    @in-example:  {"jsonrpc":"2.0","id":1,"method":"call","params":["","ts-devices","get_status",{}]}
+--]]
+function M.get_status()
+    local c = uci.cursor()
+    local function g(k, d) return c:get(CONF, "global", k) or d end
+
+    local res = {
+        enabled = g("enabled", "0") == "1",
+        default_policy = g("default_policy", "tailscale"),
+        tailnet_access = g("tailnet_access", "1") == "1",
+        router_direct = g("router_direct", "0") == "1",
+        killswitch = g("killswitch", "0") == "1",
+    }
+
+    local warnings = {}
+    local health = { rules = {} }
+
+    local _, rules = run({ "/sbin/ip", "-4", "rule" })
+    local prefs, ts_pref = {}, nil
+    for line in (rules or ""):gmatch("[^\n]+") do
+        local p, rest = line:match("^(%d+):%s*(.-)%s*$")
+        if p then
+            p = tonumber(p)
+            prefs[p] = true
+            if not ts_pref and rest == "from all lookup " .. TS_TABLE then
+                ts_pref = p
+            end
+        end
+    end
+    for _, p in ipairs(OUR_PREFS) do
+        if prefs[p] then health.rules[#health.rules + 1] = p end
+    end
+
+    health.table_loaded = (run({ "/usr/sbin/nft", "-s", "list", "table", "inet", "ts_devices" }))
+    health.ts_rule_pref = ts_pref
+    health.gl_anchor = prefs[GL_ANCHOR] == true
+
+    local last_ours = res.router_direct and P_RTR or P_BYPASS
+    health.order_ok = ts_pref ~= nil and ts_pref > last_ours
+
+    local ts_enabled = c:get("tailscale", "settings", "enabled") == "1"
+    local exit_ip = c:get("tailscale", "settings", "exit_node_ip") or ""
+    -- state: off (Tailscale disabled on GL's page) | no_exit_node | not_running
+    --        | no_answer (status unreadable) | not_ready (backend not Running)
+    --        | offline | online
+    local exit = { ts_enabled = ts_enabled, configured = ts_enabled and exit_ip ~= "",
+                   ip = exit_ip, online = false, name = "", state = "online" }
+    local st, why
+    if not ts_enabled then
+        exit.state = "off"
+    elseif exit_ip == "" then
+        exit.state = "no_exit_node"
+    else
+        st, why = tailscale_status()
+        if not st then exit.state = why end
+    end
+    if st then
+        exit.backend = st.BackendState
+        local ens = st.ExitNodeStatus
+        if type(ens) == "table" then
+            exit.online = ens.Online == true
+            if type(st.Peer) == "table" then
+                for _, peer in pairs(st.Peer) do
+                    if type(peer) == "table" and peer.ID == ens.ID then
+                        exit.name = peer.HostName or ""
+                        break
+                    end
+                end
+            end
+        end
+        if st.BackendState ~= "Running" then
+            exit.state = "not_ready"
+        elseif not exit.online then
+            exit.state = "offline"
+        end
+    end
+    health.exit_node = exit
+
+    if not res.enabled then
+        warnings[#warnings + 1] = "Plugin is disabled: every device follows Tailscale's default routing."
+    else
+        if not health.table_loaded then
+            warnings[#warnings + 1] = "Device marking table is not loaded."
+        end
+        if #health.rules == 0 then
+            warnings[#warnings + 1] = "Routing rules are not installed."
+        end
+        if ts_pref and not health.order_ok then
+            warnings[#warnings + 1] = "Tailscale's routing rule moved ahead of ours; toggles have no effect."
+        end
+        if not health.gl_anchor then
+            warnings[#warnings + 1] = "GL policy rule 6000 is missing; direct devices use the main table."
+        end
+    end
+    local exit_msg = {
+        off = "Tailscale is turned off on GL's Tailscale page, so every device uses the regular internet.",
+        no_exit_node = "No exit node is set on GL's Tailscale page, so devices set to Tailscale use the regular internet.",
+        not_running = "Tailscale is enabled but not running yet, so devices set to Tailscale use the regular internet for now.",
+        no_answer = "Couldn't read Tailscale's status (it may be busy reconnecting). Routing rules are unaffected.",
+        not_ready = "Tailscale is still connecting (" .. tostring(exit.backend) .. ").",
+        offline = "Exit node " .. (exit.name ~= "" and exit.name or exit.ip) ..
+            " is offline: devices set to Tailscale have no internet until it comes back.",
+    }
+    if exit_msg[exit.state] then
+        warnings[#warnings + 1] = exit_msg[exit.state]
+    end
+    if res.killswitch and not exit.configured then
+        warnings[#warnings + 1] = "Kill switch is inactive because no exit node is set."
+    end
+
+    res.health = health
+    res.warnings = warnings
+    res.healthy = res.enabled and #warnings == 0
+    return res
+end
+
+--[[
+    @method-type: call
+    @method-name: get_devices
+    @method-desc: Known devices (GL client list plus configured entries) with their effective policy
+
+    @out array   devices        [{mac, ip, name, online, iface, policy, explicit, private_mac, on_lan}]
+    @out string  default_policy Policy of devices without an entry
+    @in-example:  {"jsonrpc":"2.0","id":1,"method":"call","params":["","ts-devices","get_devices",{}]}
+--]]
+function M.get_devices()
+    local c = uci.cursor()
+    local default = c:get(CONF, "global", "default_policy") or "tailscale"
+    local in_lan = lan_matcher(c)
+    local renamed = gl_names(c)
+
+    local explicit = {}
+    c:foreach(CONF, "device", function(s)
+        if valid_mac(s.mac) and POLICIES[s.policy] then
+            explicit[s.mac:upper()] = { policy = s.policy, name = s.name }
+        end
+    end)
+
+    local clients = {}
+    local ok, out = run({ "/bin/ubus", "call", "gl-clients", "list" })
+    if ok then
+        local okj, d = pcall(cjson.decode, out)
+        if okj and type(d) == "table" and type(d.clients) == "table" then
+            clients = d.clients
+        end
+    end
+
+    local list, seen = {}, {}
+    local function add(mac, cl)
+        mac = mac:upper()
+        if seen[mac] then return end
+        seen[mac] = true
+        local e = explicit[mac]
+        local ip = type(cl) == "table" and type(cl.ip) == "string" and cl.ip or ""
+        local gl_name = type(cl) == "table" and type(cl.name) == "string" and cl.name or ""
+        -- same precedence as GL's Clients page: user's name, then announced
+        if renamed[mac] then gl_name = renamed[mac] end
+        list[#list + 1] = {
+            mac = mac,
+            ip = ip,
+            name = gl_name ~= "" and gl_name or (e and e.name) or "",
+            online = type(cl) == "table" and cl.online == true,
+            iface = type(cl) == "table" and type(cl.iface) == "string" and cl.iface or "",
+            policy = e and e.policy or default,
+            explicit = e ~= nil,
+            -- locally administered bit: randomised / private Wi-Fi address
+            private_mac = math.floor(tonumber(mac:sub(1, 2), 16) / 2) % 2 == 1,
+            on_lan = ip == "" or in_lan(ip),
+        }
+    end
+
+    for mac, cl in pairs(clients) do
+        if valid_mac(mac) then add(mac, cl) end
+    end
+    for mac in pairs(explicit) do add(mac, nil) end
+
+    table.sort(list, function(a, b)
+        if a.online ~= b.online then return a.online end
+        local an, bn = a.name:lower(), b.name:lower()
+        if an ~= bn then
+            if an == "" then return false end
+            if bn == "" then return true end
+            return an < bn
+        end
+        return a.mac < b.mac
+    end)
+
+    return { devices = list, default_policy = default }
+end
+
+--[[
+    @method-type: call
+    @method-name: set_device
+    @method-desc: Set a device's policy and apply immediately
+
+    @in  string  mac      Device MAC address
+    @in  string  policy   tailscale | direct | default (remove the entry)
+    @in  string  ?name    Optional label stored with the entry
+    @out number  ?err_code  -1 apply failed
+    @out string  ?err_msg   Error message
+    @in-example:  {"jsonrpc":"2.0","id":1,"method":"call","params":["","ts-devices","set_device",{"mac":"AA:BB:CC:DD:EE:FF","policy":"direct"}]}
+--]]
+function M.set_device(params)
+    params = params or {}
+    for k in pairs(params) do
+        if k ~= "mac" and k ~= "policy" and k ~= "name" then
+            return rpc.ERROR_CODE_INVALID_PARAMS, "unknown parameter " .. tostring(k)
+        end
+    end
+    if not valid_mac(params.mac) then
+        return rpc.ERROR_CODE_INVALID_PARAMS, "invalid mac"
+    end
+    local policy = params.policy
+    if not POLICIES[policy] and policy ~= "default" then
+        return rpc.ERROR_CODE_INVALID_PARAMS, "invalid policy"
+    end
+    local name = params.name
+    if name ~= nil and (type(name) ~= "string" or #name > 64) then
+        return rpc.ERROR_CODE_INVALID_PARAMS, "invalid name"
+    end
+
+    local argv = { CLI, "-q", "set", params.mac, policy }
+    if name and name ~= "" then argv[#argv + 1] = name end
+
+    local ok, out = run(argv, 40000)
+    if not ok then
+        return { err_code = -1, err_msg = trim(out) ~= "" and trim(out) or "apply failed" }
+    end
+    return {}
+end
+
+--[[
+    @method-type: call
+    @method-name: set_config
+    @method-desc: Change plugin settings (any subset) and apply once
+
+    @in  bool    ?enabled
+    @in  string  ?default_policy  tailscale | direct
+    @in  bool    ?tailnet_access
+    @in  bool    ?router_direct
+    @in  bool    ?killswitch
+    @out number  ?err_code  -1 apply failed
+    @out string  ?err_msg   Error message
+    @in-example:  {"jsonrpc":"2.0","id":1,"method":"call","params":["","ts-devices","set_config",{"tailnet_access":false}]}
+--]]
+function M.set_config(params)
+    params = params or {}
+    local argv = { CLI, "-q", "option" }
+    for k, v in pairs(params) do
+        if BOOL_KEYS[k] then
+            if type(v) ~= "boolean" then
+                return rpc.ERROR_CODE_INVALID_PARAMS, "invalid " .. k
+            end
+            argv[#argv + 1] = k
+            argv[#argv + 1] = v and "1" or "0"
+        elseif k == "default_policy" then
+            if not POLICIES[v] then
+                return rpc.ERROR_CODE_INVALID_PARAMS, "invalid default_policy"
+            end
+            argv[#argv + 1] = k
+            argv[#argv + 1] = v
+        else
+            return rpc.ERROR_CODE_INVALID_PARAMS, "unknown parameter " .. tostring(k)
+        end
+    end
+    if #argv == 3 then
+        return rpc.ERROR_CODE_INVALID_PARAMS, "nothing to set"
+    end
+
+    local ok, out = run(argv, 40000)
+    if not ok then
+        return { err_code = -1, err_msg = trim(out) ~= "" and trim(out) or "apply failed" }
+    end
+    return {}
+end
+
+return M
