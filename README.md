@@ -44,8 +44,11 @@ requirements above, but are untested. Reports are welcome.
 SSH into the router (`ssh root@192.168.8.1`) and run:
 
 ```sh
-wget -O /tmp/tsd-install.sh https://github.com/karthik-ir/gl-tailscale-devices/releases/latest/download/install.sh && sh /tmp/tsd-install.sh
+curl -fsSL -o /tmp/tsd-install.sh https://github.com/karthik-ir/gl-tailscale-devices/releases/latest/download/install.sh && sh /tmp/tsd-install.sh
 ```
+
+(No `curl` on your router? Use `wget -O /tmp/tsd-install.sh` with the same
+URL instead.)
 
 The installer checks that your router is supported, downloads the package
 from the latest [release](https://github.com/karthik-ir/gl-tailscale-devices/releases),

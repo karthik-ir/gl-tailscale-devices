@@ -74,7 +74,7 @@ jobs:
             --notes "Install on the router (SSH):
 
           \`\`\`sh
-          wget -O /tmp/tsd-install.sh https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/install.sh && sh /tmp/tsd-install.sh
+          curl -fsSL -o /tmp/tsd-install.sh https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/install.sh && sh /tmp/tsd-install.sh
           \`\`\`
 
           Or install the package directly: \`opkg install ts-devices.ipk\`. Checksums are in the \`.sha256\` files." \

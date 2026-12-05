@@ -1,7 +1,7 @@
 #!/bin/sh
 # One-line installer for ts-devices (Tailscale Devices for GL.iNet routers).
 # Run on the router:
-#   wget -O /tmp/tsd-install.sh https://github.com/@REPO@/releases/latest/download/install.sh && sh /tmp/tsd-install.sh
+#   curl -fsSL -o /tmp/tsd-install.sh https://github.com/@REPO@/releases/latest/download/install.sh && sh /tmp/tsd-install.sh
 #
 # Checks the router is supported, downloads the package from the same GitHub
 # release as this installer, checks its SHA-256, then installs it with opkg.
@@ -19,6 +19,16 @@ CONF=/etc/config/ts_devices
 @CHECK@
 
 say() { echo "ts-devices: $*"; }
+
+# curl first: GL firmware ships it, and OpenWrt's wget (uclient-fetch) can
+# fail to connect to github.com on some routers where curl works.
+fetch() {
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL --retry 2 -m 120 -o "$1" "$2"
+	else
+		wget -q -T 60 -O "$1" "$2"
+	fi
+}
 die() { echo "ts-devices: error: $*" >&2; rm -rf "$TMP"; exit 1; }
 
 [ "$(id -u)" = 0 ] || die "run this as root on the router"
@@ -36,8 +46,8 @@ if [ -n "$TSD_IPK" ]; then
 else
 	BASE=https://github.com/$REPO/releases/download/$RELEASE
 	say "downloading $RELEASE from $BASE"
-	wget -q -O "$IPK" "$BASE/$NAME" || die "download failed (does release $RELEASE exist?)"
-	wget -q -O "$IPK.sha256" "$BASE/$NAME.sha256" || die "checksum download failed"
+	fetch "$IPK" "$BASE/$NAME" || die "download failed (does release $RELEASE exist?)"
+	fetch "$IPK.sha256" "$BASE/$NAME.sha256" || die "checksum download failed"
 fi
 
 if [ -f "$IPK.sha256" ]; then
