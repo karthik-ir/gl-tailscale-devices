@@ -1,0 +1,8 @@
+#!/bin/sh
+# Remove the plugin's rules and nft table before its files go away.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+
+# (procd has no instance to delete since the service runs no daemon; quiet that)
+/etc/init.d/ts-devices stop >/dev/null 2>&1
+/etc/init.d/ts-devices disable >/dev/null 2>&1
+exit 0

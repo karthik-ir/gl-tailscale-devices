@@ -1,0 +1,81 @@
+name: build
+
+# Every push and pull request: check the scripts and build the package.
+# A version tag (v1.2.3): also publish a GitHub release with the package,
+# the one-line installer and their SHA-256 checksums.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check shell scripts
+        run: |
+          for f in files/usr/bin/ts-devices files/etc/init.d/ts-devices pkg/* tools/*.sh; do
+            sh -n "$f"
+          done
+
+      - name: Check the built web page matches its source
+        # compare content, not bytes: gzip output differs between gzip versions
+        run: |
+          cp files/www/views/gl-sdk4-ui-tsdevices.common.js.gz /tmp/committed.gz
+          tools/build-ui.sh
+          zcat /tmp/committed.gz | cmp - ui/tsdevices.view.js ||
+            { echo "::error::run tools/build-ui.sh and commit the .gz"; exit 1; }
+
+      - name: Build package
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            VERSION=${GITHUB_REF_NAME#v}
+          else
+            VERSION=0.0.0-dev.$(git rev-parse --short HEAD)
+          fi
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python3 tools/build-ipk.py "$VERSION"
+          sh -n dist/install.sh
+          (cd dist && sha256sum -c ts-devices.ipk.sha256 install.sh.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ts-devices
+          path: dist/
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ts-devices
+          path: dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --notes "Install on the router (SSH):
+
+          \`\`\`sh
+          wget -O /tmp/tsd-install.sh https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/install.sh && sh /tmp/tsd-install.sh
+          \`\`\`
+
+          Or install the package directly: \`opkg install ts-devices.ipk\`. Checksums are in the \`.sha256\` files." \
+            --generate-notes

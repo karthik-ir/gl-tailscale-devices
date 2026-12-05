@@ -1,3 +1,4 @@
 # Router state dumps (full uci export incl. Wi-Fi keys) - never commit
 snapshots/
 .DS_Store
+dist/

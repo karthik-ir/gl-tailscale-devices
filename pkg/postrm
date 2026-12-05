@@ -1,0 +1,10 @@
+#!/bin/sh
+[ -n "$IPKG_INSTROOT" ] && exit 0
+
+rm -rf /var/run/ts-devices
+rm -f /var/lock/ts-devices.lock
+
+# Drop the cached RPC module from GL's web server (see postinst).
+pid=$(ubus call service list '{"name":"nginx"}' 2>/dev/null | jsonfilter -e '@.nginx.instances.*.pid' | head -n1)
+[ -n "$pid" ] && kill -HUP "$pid"
+exit 0

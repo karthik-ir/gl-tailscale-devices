@@ -1,0 +1,17 @@
+#!/bin/sh
+[ -n "$IPKG_INSTROOT" ] && exit 0
+
+# On upgrade opkg keeps the user's settings and drops the packaged defaults
+# next to them as ts_devices-opkg; those defaults are not needed.
+rm -f /etc/config/ts_devices-opkg
+
+/etc/init.d/ts-devices enable
+/etc/init.d/ts-devices restart >/dev/null 2>&1
+
+# GL's web server caches RPC modules per nginx worker. Its init script has no
+# reload, so SIGHUP the master (nginx's own graceful reload) to load ours.
+pid=$(ubus call service list '{"name":"nginx"}' 2>/dev/null | jsonfilter -e '@.nginx.instances.*.pid' | head -n1)
+[ -n "$pid" ] && kill -HUP "$pid"
+
+echo "ts-devices installed: open GL's admin panel > Applications > Tailscale Devices"
+exit 0

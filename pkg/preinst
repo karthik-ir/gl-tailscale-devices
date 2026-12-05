@@ -1,0 +1,11 @@
+#!/bin/sh
+# Refuse to install on routers the plugin cannot work on.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+
+@CHECK@
+
+if ! tsd_check; then
+	echo "ts-devices: this router is not supported (see above); nothing was installed." >&2
+	exit 1
+fi
+exit 0

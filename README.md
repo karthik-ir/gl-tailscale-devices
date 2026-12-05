@@ -24,7 +24,7 @@ one switch per device, plus a few global settings.
   leaking to the WAN, when the exit node route is gone.
 - **Health checks** shown on the page and with `ts-devices status`.
 - **Isolated by design:** only reads GL and Tailscale settings, never writes
-  them. A clean uninstall removes everything it added.
+  them. Uninstalling removes everything it added except your settings file.
 
 ## Requirements
 
@@ -33,7 +33,7 @@ one switch per device, plus a few global settings.
 | Router | GL.iNet with firmware **4.x** in **Router** mode |
 | Firewall | **fw4 / nftables** (OpenWrt 22.03 or newer). Check with `ls /sbin/fw4`. iptables-based firmware is not supported. |
 | Tailscale | Set up and working on GL's **Applications → Tailscale** page, with an **exit node** selected |
-| Access | SSH as `root`, with key login, for the install script |
+| Access | SSH as `root` to run the installer (same password as GL's admin panel) |
 
 **Tested on:** GL-AXT1800 (Slate AX), firmware 4.8.5 (OpenWrt 23.05),
 Tailscale 1.80.3. Other models and firmware should work if they meet the
@@ -41,22 +41,27 @@ requirements above, but are untested. Reports are welcome.
 
 ## Install
 
-From a Mac or Linux machine, with SSH key access to the router:
+SSH into the router (`ssh root@192.168.8.1`) and run:
 
-```bash
-git clone https://github.com/karthik-ir/gl-tailscale-devices.git
-cd gl-tailscale-devices
-tools/install.sh root@192.168.8.1
+```sh
+wget -O /tmp/tsd-install.sh https://github.com/karthik-ir/gl-tailscale-devices/releases/latest/download/install.sh && sh /tmp/tsd-install.sh
 ```
 
-The script copies the plugin files, enables the service and prints
-`ts-devices status`. Running it again upgrades in place; your device choices
-in `/etc/config/ts_devices` are never overwritten.
+The installer checks that your router is supported, downloads the package
+from the latest [release](https://github.com/karthik-ir/gl-tailscale-devices/releases),
+verifies its SHA-256 checksum and installs it with `opkg`. If the router isn't
+supported, it says why and changes nothing.
 
 Then open GL's admin panel and go to **Applications → Tailscale Devices**.
 
-> After a firmware upgrade, run the install script again. Your settings are
-> kept (`/lib/upgrade/keep.d/ts-devices`), but the plugin files are not.
+- **Upgrade:** run the same command again. Your settings are kept.
+- **Specific version:** `TSD_VERSION=v0.1.0 sh /tmp/tsd-install.sh`
+- **Without the installer:** download `ts-devices.ipk` from a release, copy
+  it to the router and run `opkg install /tmp/ts-devices.ipk`. The package
+  runs the same compatibility check.
+
+> After a firmware upgrade, run the installer again. Your settings are kept
+> (`/lib/upgrade/keep.d/ts-devices`), but the package itself may not be.
 
 ## Usage
 
@@ -116,11 +121,13 @@ preferences (it never runs `tailscale up` or `tailscale set`); your exit node.
 On the router:
 
 ```sh
-ts-devices uninstall
+opkg remove ts-devices
 ```
 
-This removes the plugin's rules, its nftables table, its files and its boot
-script. Your `/etc/config/ts_devices` is removed too.
+(`ts-devices uninstall` does the same.) This removes the plugin's rules, its
+nftables table, its files and its boot script. Like any OpenWrt package, it
+keeps your settings in `/etc/config/ts_devices` if you changed them; delete
+that file too for a complete removal.
 
 ## Project layout
 
@@ -128,7 +135,10 @@ script. Your `/etc/config/ts_devices` is removed too.
 |---|---|
 | `files/` | Files installed on the router, at their target paths |
 | `ui/tsdevices.view.js` | Source of the web page (Vue 2 render function, GL's view format) |
-| `tools/install.sh` | Install or upgrade over SSH |
+| `pkg/` | Package scripts, the shared compatibility check and the one-line installer |
+| `tools/build-ipk.py` | Build `dist/ts-devices.ipk` and `dist/install.sh` (needs Python 3) |
+| `.github/workflows/release.yml` | CI: checks and builds on every push; a `v*` tag publishes a release |
+| `tools/install.sh` | Developer install over SSH from a checkout. Not a package: don't use it on a router that has the package installed. |
 | `tools/build-ui.sh` | Check and gzip the page into `files/www/views/` (needs Node.js) |
 | `tools/snapshot.sh` | Record router state, to diff before and after install |
 | `tools/rpc.sh` | Call the plugin's RPC methods from the router, for testing |
@@ -136,10 +146,12 @@ script. Your `/etc/config/ts_devices` is removed too.
 After editing `ui/tsdevices.view.js`, run `tools/build-ui.sh` and commit both
 the source and the built `.gz`.
 
+To release: push a tag such as `v0.2.0`. GitHub Actions builds the package
+and installer and publishes them, with checksums, as a GitHub release.
+
 ## Known limitations
 
 - IPv4 only for the per-device choice.
-- Not packaged as an `.ipk` yet; install with the script.
 - Only tested on one model and firmware (see Requirements).
 - The kill switch has not been tested during a real exit-node outage.
 - Relies on GL's undocumented web UI internals, which a firmware update could

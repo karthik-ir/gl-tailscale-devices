@@ -346,6 +346,10 @@ cmd_status() {
 }
 
 cmd_uninstall() {
+	# Installed as a package: let opkg remove it (its prerm/postrm clean up)
+	if opkg status "$PKG" 2>/dev/null | grep -q '^Status:.* installed'; then
+		exec opkg remove "$PKG"
+	fi
 	/etc/init.d/ts-devices disable 2>/dev/null
 	with_lock do_clear
 	had_rpc=; [ -f /usr/lib/oui-httpd/rpc/ts-devices ] && had_rpc=1
