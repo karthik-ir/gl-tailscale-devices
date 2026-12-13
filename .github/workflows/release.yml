@@ -1,9 +1,15 @@
 name: build
 
-# Every push and pull request: check the scripts and build the package.
-# A version tag (v1.2.3): also publish a GitHub release with the packages
-# (.ipk for opkg, .apk for OpenWrt 25.12+), the one-line installer and their
-# SHA-256 checksums.
+# Every push and pull request: check the scripts and build the packages.
+#
+# Releases (.ipk for opkg, .apk for OpenWrt 25.12+, the one-line installer and
+# their SHA-256 checksums, published as a GitHub release):
+#   - automatically when a pull request is merged into main and the package
+#     changed since the last release. The patch number goes up; label the pull
+#     request release:minor or release:major for a bigger step, or
+#     release:skip to publish nothing.
+#   - when a version tag (v1.2.3) is pushed, as that version.
+# tools/release-version.sh makes these decisions.
 on:
   push:
     branches: [main]
@@ -13,11 +19,25 @@ on:
 permissions:
   contents: read
 
+# one run per branch at a time, so two quick merges never pick the same version;
+# a newer pull request push cancels the older run
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read   # the merged pull request's release labels
+    outputs:
+      release: ${{ steps.version.outputs.release }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0    # tags and history, to find the last release
 
       - uses: actions/setup-node@v4
         with:
@@ -37,16 +57,17 @@ jobs:
       - name: Check the built web page matches its sources
         run: tools/build-ui.sh --check
 
+      - name: Decide on a release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/release-version.sh
+
       - name: Build packages
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          APK_VERSION: ${{ steps.version.outputs.apk_version }}
         run: |
-          if [ "${GITHUB_REF_TYPE}" = tag ]; then
-            VERSION=${GITHUB_REF_NAME#v}
-            APK_VERSION=$VERSION
-          else
-            VERSION=0.0.0-dev.$(git rev-parse --short HEAD)
-            # apk versions allow no free text: 0.0.0_git<commit time>
-            APK_VERSION=0.0.0_git$(git log -1 --format=%ct)
-          fi
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python3 tools/build-ipk.py "$VERSION"
           tools/build-apk.sh "$APK_VERSION"
           sh -n dist/install.sh
@@ -58,7 +79,7 @@ jobs:
           path: dist/
 
   release:
-    if: github.ref_type == 'tag'
+    if: needs.build.outputs.release == 'true'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -69,17 +90,21 @@ jobs:
           name: ts-devices
           path: dist
 
+      # Creates the tag on this commit when it doesn't exist yet. A tag made with
+      # this workflow's token starts no new workflow run, so nothing releases twice.
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          gh release create "$TAG" dist/* \
             --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
             --notes "Install on the router (SSH):
 
           \`\`\`sh
-          curl -fsSL -o /tmp/tsd-install.sh https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/install.sh && sh /tmp/tsd-install.sh
+          curl -fsSL -o /tmp/tsd-install.sh https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/install.sh && sh /tmp/tsd-install.sh
           \`\`\`
 
           Or install a package directly: \`opkg install ts-devices.ipk\`, or on OpenWrt 25.12 and newer \`apk add --allow-untrusted ts-devices.apk\`. Checksums are in the \`.sha256\` files." \
