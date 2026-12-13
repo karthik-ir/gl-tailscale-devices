@@ -173,6 +173,7 @@ that file too for a complete removal.
 | `tools/snapshot.sh` | Record router state, to diff before and after install |
 | `tools/rpc.sh` | Call the plugin's RPC methods from the router, for testing |
 | `tools/test-engine.sh` | Test the installed engine's JSON and exit-node states over SSH (read-only; needs `jq`) |
+| `tools/openwrt-docker.sh` | Run stock OpenWrt (24.10 or 25.12) and a LAN client in Docker, install this checkout and test it, including real routing. No router needed |
 
 After editing anything in `ui/`, run `tools/build-ui.sh` and commit both the
 sources and the built `.gz` (CI checks they match). To try the page without a
