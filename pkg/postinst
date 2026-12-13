@@ -8,10 +8,9 @@ rm -f /etc/config/ts_devices-opkg
 /etc/init.d/ts-devices enable
 /etc/init.d/ts-devices restart >/dev/null 2>&1
 
-# GL's web server caches RPC modules per nginx worker. Its init script has no
-# reload, so SIGHUP the master (nginx's own graceful reload) to load ours.
-pid=$(ubus call service list '{"name":"nginx"}' 2>/dev/null | jsonfilter -e '@.nginx.instances.*.pid' | head -n1)
-[ -n "$pid" ] && kill -HUP "$pid"
+# Put the web pages in place for every admin UI on this router (GL's panel,
+# LuCI) and have them notice.
+sh /usr/share/ts-devices/deploy.sh deploy
 
-echo "ts-devices installed: open GL's admin panel > Applications > Tailscale Devices"
+echo "ts-devices installed: GL admin panel > Applications > Tailscale Devices (LuCI: Services > Tailscale Devices)"
 exit 0

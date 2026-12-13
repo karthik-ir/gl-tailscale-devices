@@ -1,0 +1,15 @@
+{
+	"luci-app-ts-devices": {
+		"description": "Grant access to the Tailscale Devices plugin",
+		"read": {
+			"ubus": {
+				"ts-devices": [ "get_status", "get_devices" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"ts-devices": [ "set_device", "set_config" ]
+			}
+		}
+	}
+}

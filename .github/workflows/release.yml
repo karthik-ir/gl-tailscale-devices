@@ -24,17 +24,17 @@ jobs:
 
       - name: Check shell scripts
         run: |
-          for f in files/usr/bin/ts-devices files/etc/init.d/ts-devices pkg/* tools/*.sh; do
+          for f in files/usr/bin/ts-devices files/etc/init.d/ts-devices files/usr/share/ts-devices/deploy.sh files/usr/share/ts-devices/ui/luci/rpcd.sh pkg/* tools/*.sh; do
             sh -n "$f"
           done
 
-      - name: Check the built web page matches its source
-        # compare content, not bytes: gzip output differs between gzip versions
+      - name: Check the Lua adapter
         run: |
-          cp files/www/views/gl-sdk4-ui-tsdevices.common.js.gz /tmp/committed.gz
-          tools/build-ui.sh
-          zcat /tmp/committed.gz | cmp - ui/tsdevices.view.js ||
-            { echo "::error::run tools/build-ui.sh and commit the .gz"; exit 1; }
+          sudo apt-get install -y --no-install-recommends lua5.3
+          luac5.3 -p files/usr/share/ts-devices/ui/gl/rpc.lua
+
+      - name: Check the built web page matches its sources
+        run: tools/build-ui.sh --check
 
       - name: Build package
         run: |

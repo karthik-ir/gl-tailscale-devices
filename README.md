@@ -4,7 +4,8 @@ Choose, device by device, which clients on your GL.iNet router go out through
 your **Tailscale exit node** and which use the **regular internet**, much like
 GL's VPN dashboard does for WireGuard and OpenVPN.
 
-It adds a page to GL's admin panel under **Applications → Tailscale Devices**:
+It adds a page to GL's admin panel under **Applications → Tailscale Devices**
+(and, if your router has LuCI, to **Services → Tailscale Devices** there too):
 one switch per device, plus a few global settings.
 
 ![Tailscale Devices page in GL's admin panel](docs/screenshot.png)
@@ -60,6 +61,9 @@ verifies its SHA-256 checksum and installs it with `opkg`. If the router isn't
 supported, it says why and changes nothing.
 
 Then open GL's admin panel and go to **Applications → Tailscale Devices**.
+If the router also runs LuCI (GL serves it on port 8080, sign in as `root`
+with the admin password), the same page is under **Services → Tailscale
+Devices**. The installer adds the page to each of the two that it finds.
 
 - **Upgrade:** run the same command again. Your settings are kept.
 - **Specific version:** `TSD_VERSION=v0.1.0 sh /tmp/tsd-install.sh`
@@ -83,6 +87,8 @@ Then open GL's admin panel and go to **Applications → Tailscale Devices**.
 
 ```sh
 ts-devices status                              # settings, health checks, devices
+ts-devices status --json                       # the same, as JSON
+ts-devices devices --json                      # known devices and their policy, as JSON
 ts-devices set AA:BB:CC:DD:EE:FF direct Laptop # or: tailscale | default
 ts-devices option default_policy direct        # change settings
 ts-devices option killswitch 1 router_direct 0
@@ -115,8 +121,20 @@ its own pieces in front of that:
   tailnet traffic instead, so it never leaks to the WAN.
 - Optional rules **5263–5264** (router direct) and **5280** (kill switch).
 
-Everything is applied by one script, `/usr/bin/ts-devices`. The web page talks
-to a small Lua RPC module that only reads state and calls that script.
+Everything is done by one script, `/usr/bin/ts-devices`: it applies the rules,
+runs the health checks and lists the devices (`status --json`, `devices --json`),
+so the logic exists once. The web page is one piece of plain JavaScript shared
+by both admin UIs; each UI has a thin adapter that passes its calls to the
+script:
+
+```
+GL admin panel ─ GL wrapper ─┐                                     ┌─ ip rules, nft table
+                             ├─ shared page ─ adapter ─ ts-devices ┤
+LuCI ─────────── LuCI wrapper┘                                     └─ GL / Tailscale (read only)
+```
+
+The adapters (a Lua module for GL, an rpcd script for LuCI) never build shell
+commands from request data; the script validates every value itself.
 
 ### What it never touches
 
@@ -141,7 +159,12 @@ that file too for a complete removal.
 | Path | What it is |
 |---|---|
 | `files/` | Files installed on the router, at their target paths |
-| `ui/tsdevices.view.js` | Source of the web page (Vue 2 render function, GL's view format) |
+| `files/usr/bin/ts-devices` | The engine: rules, health checks, JSON output |
+| `files/usr/share/ts-devices/ui/` | The web pages and adapters of each admin UI. `deploy.sh` copies the ones for the admin UIs the router has into place |
+| `ui/core/core.js` | The page itself: plain JavaScript, no framework, shared by every host |
+| `ui/gl/wrapper.js` | GL's wrapper: GL's title and cards, GL's RPC call and theme colours |
+| `ui/luci/wrapper.js` | LuCI's wrapper: a LuCI view, rpcd calls, LuCI's theme colours |
+| `ui/dev/harness.html` | Try the page with fake data in a browser, no router needed |
 | `pkg/` | Package scripts, the shared compatibility check and the one-line installer |
 | `tools/build-ipk.py` | Build `dist/ts-devices.ipk` and `dist/install.sh` (needs Python 3) |
 | `.github/workflows/release.yml` | CI: checks and builds on every push; a `v*` tag publishes a release |
@@ -149,9 +172,13 @@ that file too for a complete removal.
 | `tools/build-ui.sh` | Check and gzip the page into `files/www/views/` (needs Node.js) |
 | `tools/snapshot.sh` | Record router state, to diff before and after install |
 | `tools/rpc.sh` | Call the plugin's RPC methods from the router, for testing |
+| `tools/test-engine.sh` | Test the installed engine's JSON and exit-node states over SSH (read-only; needs `jq`) |
+| `tools/openwrt-docker.sh` | Run stock OpenWrt (24.10 or 25.12) and a LAN client in Docker, install this checkout and test it, including real routing. No router needed |
 
-After editing `ui/tsdevices.view.js`, run `tools/build-ui.sh` and commit both
-the source and the built `.gz`.
+After editing anything in `ui/`, run `tools/build-ui.sh` and commit both the
+sources and the built `.gz` (CI checks they match). To try the page without a
+router: `python3 -m http.server` in the repo root, then open
+`/ui/dev/harness.html`.
 
 To release: push a tag such as `v0.2.0`. GitHub Actions builds the package
 and installer and publishes them, with checksums, as a GitHub release.

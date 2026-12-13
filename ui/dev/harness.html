@@ -1,0 +1,56 @@
+<!doctype html>
+<!-- Development harness for the shared UI core: fake data, no router needed.
+     Serve the repo root (python3 -m http.server) and open /ui/dev/harness.html.
+     Query: ?theme=dark  ?slow=1 (slow status)  ?fail=1 (set_* return an error) -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ts-devices core harness</title>
+<style>
+  body{font-family:system-ui,sans-serif;margin:0;padding:20px;background:#f2f4f7;color:#333}
+  body.dark{background:#181a1f;color:#ddd}
+  .card{background:#fff;border-radius:8px;padding:16px 0;margin:16px 0;max-width:800px}
+  body.dark .card{background:#23262d}
+  h2{padding:0 15px;margin:0 0 8px}
+  .inner{max-width:760px}
+</style>
+<h2 style="padding:0">Tailscale Devices <small id="info" style="font-weight:normal;font-size:12px"></small></h2>
+<div class="card"><div class="inner" id="settings"></div></div>
+<div class="card"><div class="inner" id="devices"></div></div>
+<script>
+var q = new URLSearchParams(location.search);
+if (q.get('theme') === 'dark') document.body.classList.add('dark');
+var state = {
+  status: { enabled: true, default_policy: 'direct', tailnet_access: false, router_direct: false, killswitch: false, healthy: true,
+    health: { rules: [5261, 5262], table_loaded: true, ts_rule_pref: 5270, gl_anchor: true, order_ok: true,
+      exit_node: { ts_enabled: true, configured: true, ip: '100.64.0.1', online: true, name: 'home-exit-node', state: 'online', backend: 'Running' } },
+    warnings: [] },
+  devices: [
+    { mac: 'AA:BB:CC:10:00:01', ip: '192.168.8.101', name: 'Living room TV', online: true, iface: '5G', policy: 'tailscale', explicit: true, private_mac: false, on_lan: true },
+    { mac: 'AA:BB:CC:10:00:02', ip: '192.168.8.102', name: 'Work laptop', online: true, iface: '5G', policy: 'tailscale', explicit: true, private_mac: false, on_lan: true },
+    { mac: 'AA:BB:CC:10:00:03', ip: '192.168.8.103', name: 'Phone <b>"x"</b>', online: true, iface: '2.4G', policy: 'direct', explicit: false, private_mac: true, on_lan: true },
+    { mac: 'AA:BB:CC:10:00:04', ip: '192.168.8.104', name: 'Game console', online: true, iface: 'LAN', policy: 'direct', explicit: false, private_mac: false, on_lan: true },
+    { mac: 'AA:BB:CC:10:00:05', ip: '', name: '', online: false, iface: '', policy: 'direct', explicit: false, private_mac: true, on_lan: true },
+    { mac: 'AA:BB:CC:10:00:06', ip: '10.9.9.9', name: 'Guest tablet', online: false, iface: '', policy: 'direct', explicit: false, private_mac: false, on_lan: false }
+  ]
+};
+var log = [];
+function delay(v, ms) { return new Promise(function (ok) { setTimeout(function () { ok(JSON.parse(JSON.stringify(v))); }, ms); }); }
+function call(method, p) {
+  log.push([method, p]); document.getElementById('info').textContent = 'calls: ' + log.length;
+  if (method === 'get_status') return delay(state.status, q.get('slow') ? 3000 : 150);
+  if (method === 'get_devices') return delay({ devices: state.devices, default_policy: state.status.default_policy }, 100);
+  if (q.get('fail')) return delay({ err_code: -1, err_msg: 'error: apply failed (test)' }, 200);
+  if (method === 'set_config') Object.keys(p).forEach(function (k) { state.status[k] = p[k]; });
+  if (method === 'set_device') state.devices.forEach(function (d) {
+    if (d.mac === p.mac) { if (p.policy === 'default') { d.explicit = false; d.policy = state.status.default_policy; } else { d.explicit = true; d.policy = p.policy; } }
+  });
+  return delay([], 300);
+}
+fetch('../core/core.js').then(function (r) { return r.text(); }).then(function (src) {
+  var core = (0, eval)(src);
+  window.ui = core.mount({ settings: document.getElementById('settings'), devices: document.getElementById('devices') }, { call: call, theme: q.get('theme') === 'dark' ? {
+    '--tsd-text': '#ddd', '--tsd-weak': '#9aa0aa', '--tsd-hint': '#777', '--tsd-divider': '#333842', '--tsd-primary': '#5b8cff',
+    '--tsd-success': '#4cc38a', '--tsd-success-bg': '#1d3a2d', '--tsd-warning': '#f0a040', '--tsd-warning-bg': '#3d2e18',
+    '--tsd-info': '#7aa2ff', '--tsd-info-bg': '#1f2a44', '--tsd-badge-bg': '#333842', '--tsd-hover': '#333842', '--tsd-switch-off': '#555b66' } : undefined });
+});
+</script>

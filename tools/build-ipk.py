@@ -23,7 +23,7 @@ FILES = os.path.join(ROOT, "files")
 PKG = os.path.join(ROOT, "pkg")
 DIST = os.path.join(ROOT, "dist")
 
-EXECUTABLE = {"usr/bin/ts-devices", "etc/init.d/ts-devices"}
+EXECUTABLE = {"usr/bin/ts-devices", "etc/init.d/ts-devices", "usr/share/ts-devices/deploy.sh"}
 CONFFILES = ["/etc/config/ts_devices"]
 
 
@@ -39,14 +39,20 @@ def mtime():
 
 
 def targz(entries, when):
-    """entries: [(name, bytes, mode)] -> gzipped tar bytes (no gzip timestamp)."""
+    """entries: [(name, bytes or None, mode)] -> gzipped tar bytes (no gzip timestamp).
+    None as the content makes a directory entry."""
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.GNU_FORMAT) as tar:
         for name, data, mode in entries:
             info = tarfile.TarInfo(name)
-            info.size, info.mode, info.mtime = len(data), mode, when
+            info.mtime = when
             info.uid = info.gid = 0
             info.uname = info.gname = "root"
+            if data is None:
+                info.type, info.mode = tarfile.DIRTYPE, mode
+                tar.addfile(info)
+                continue
+            info.size, info.mode = len(data), mode
             tar.addfile(info, io.BytesIO(data))
     out = io.BytesIO()
     with gzip.GzipFile(fileobj=out, mode="wb", mtime=0, compresslevel=9) as gz:
@@ -75,6 +81,7 @@ def main():
     when = mtime()
 
     data, size = [], 0
+    dirs_seen = set()
     for top, dirs, names in os.walk(FILES):
         dirs.sort()
         dirs[:] = [d for d in dirs if not d.startswith(".")]
@@ -83,6 +90,17 @@ def main():
                 continue
             rel = os.path.relpath(os.path.join(top, n), FILES)
             body = read(os.path.join(top, n))
+            # opkg only creates directories that the package lists. List the
+            # plugin's own tree; the system directories it installs into
+            # (etc/config, usr/bin, ...) exist on every router and are left alone.
+            parts = rel.split("/")[:-1]
+            for i in range(1, len(parts) + 1):
+                d = "./" + "/".join(parts[:i])
+                if not d.startswith("./usr/share/ts-devices"):
+                    continue
+                if d not in dirs_seen:
+                    dirs_seen.add(d)
+                    data.append((d, None, 0o755))
             data.append(("./" + rel, body, 0o755 if rel in EXECUTABLE else 0o644))
             size += len(body)
 
@@ -96,7 +114,7 @@ def main():
         "Installed-Size: %d" % size,
         "Maintainer: " + args.repo.split("/")[0],
         "Description: Per-device Tailscale exit node switch for GL.iNet routers.",
-        " Adds Applications > Tailscale Devices to GL's admin panel.",
+        " Adds Tailscale Devices to GL's admin panel and to LuCI.",
         "",
     ])
     ctrl = [
@@ -126,7 +144,7 @@ def main():
             f.write("%s  %s\n" % (hashlib.sha256(body).hexdigest(), name))
         print("built dist/%s (%d bytes)" % (name, len(body)))
     os.chmod(os.path.join(DIST, "install.sh"), 0o755)
-    print("version", version, "files", len(data))
+    print("version", version, "files", len([e for e in data if e[1] is not None]))
 
 
 if __name__ == "__main__":
