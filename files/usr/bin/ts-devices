@@ -1,8 +1,9 @@
 #!/bin/sh
-# ts-devices - per-device Tailscale exit-node toggle for GL.iNet (OpenWrt) routers.
+# ts-devices - per-device Tailscale exit-node toggle for OpenWrt routers
+# (GL.iNet firmware, or plain OpenWrt with Tailscale).
 #
-# Isolation contract: this script never edits GL or Tailscale configuration.
-# It owns exactly:
+# Isolation contract: this script never edits the router's own, GL's or
+# Tailscale's configuration. It owns exactly:
 #   - uci config      /etc/config/ts_devices
 #   - nft table       inet ts_devices
 #   - ip -4 rules     prefs 5261 5262 5263 5264 5280
@@ -10,14 +11,14 @@
 #
 # How it works: packets entering from the LAN bridge get a mark bit per device
 # (0x01000000 = direct, 0x02000000 = tailscale). Rules placed just before
-# Tailscale's own "lookup 52" rule (pref 5270) send 'direct' devices on to GL's
-# policy rules (goto 6000), so they behave as if Tailscale had no exit node.
+# Tailscale's own "lookup 52" rule (pref 5270) send 'direct' devices on to the
+# router's normal routing (GL: its policy rules, goto 6000; plain OpenWrt: the
+# main table), so they behave as if Tailscale had no exit node.
 
 PKG=ts-devices
 CONF=ts_devices
 NFT_TABLE=ts_devices
 TS_TABLE=52
-GL_ANCHOR=6000
 P_TAILNET=5261
 P_BYPASS=5262
 P_RTR_TAILNET=5263
@@ -64,30 +65,40 @@ mktmp() {
 	trap 'rm -rf "$TMPD"' EXIT
 }
 
-# ---------------------------------------------------------------- host providers
-# Everything the engine reads from the router's own configuration (read-only).
-# These are the only firmware-specific parts: another firmware gets its own
-# versions of the three functions, and nothing else changes.
-HOST_EXIT_WHERE="GL's Tailscale page"
-
-# Is Tailscale switched on and which exit node is chosen? -> X_ENABLED (0|1), X_IP
-host_exit_cfg() {
-	[ "$(uci -q get tailscale.settings.enabled)" = 1 ] && X_ENABLED=1 || X_ENABLED=0
-	X_IP=$(uci -q get tailscale.settings.exit_node_ip)
+# Like timeout(1), which stock OpenWrt's busybox does not include.
+with_timeout() {
+	if command -v timeout >/dev/null; then timeout "$@"; return; fi
+	local t=$1 p w rc
+	shift
+	"$@" &
+	p=$!
+	# the watchdog must not hold our stdout open, or readers wait for it
+	(sleep "$t"; kill "$p" 2>/dev/null) </dev/null >/dev/null 2>&1 &
+	w=$!
+	wait "$p"
+	rc=$?
+	kill "$w" 2>/dev/null
+	return $rc
 }
 
-# Names the user gave devices in the router's UI: "N<US>MAC<US>name" lines.
-# GL: Clients-page renames first, then named DHCP reservations (the first
-# match wins in collect_devices).
-host_names() {
+# ---------------------------------------------------------------- host providers
+# Everything the engine reads from the router's own configuration (read-only).
+# These are the only firmware-specific parts, one set per firmware:
+#   host_exit_cfg  Tailscale on? which exit node? -> X_ENABLED (0|1), X_IP
+#   host_names     names the user gave devices: "N<US>MAC<US>name" lines
+#   host_clients   known clients:
+#                  "C<US>MAC<US>ip<US>online(0|1)<US>iface<US>announced name"
+#   host_firewall  can LAN traffic leave through tailscale0? (0 = no)
+# and these settings:
+#   HOST            gl | openwrt
+#   HOST_EXIT_WHERE where the user turns Tailscale on and picks the exit node
+#   HOST_ANCHOR     the router's own policy rule that direct devices continue
+#                   at (empty: they use the main table)
+#   HOST_EXIT_LIVE  1 when the exit node is only known from Tailscale itself
+
+# Names from DHCP reservations (Network > DHCP and DNS > Static leases).
+dhcp_host_names() {
 	local i=0 m a
-	while uci -q get "gl-client.@client[$i]" >/dev/null; do
-		m=$(uci -q get "gl-client.@client[$i].mac")
-		a=$(uci -q get "gl-client.@client[$i].alias")
-		valid_mac "$m" && [ -n "$a" ] && printf 'N%s%s%s%s\n' "$US" "$m" "$US" "$a"
-		i=$((i + 1))
-	done
-	i=0
 	while uci -q get "dhcp.@host[$i]" >/dev/null; do
 		a=$(uci -q get "dhcp.@host[$i].name")
 		[ -n "$a" ] && for m in $(uci -q get "dhcp.@host[$i].mac"); do
@@ -97,9 +108,27 @@ host_names() {
 	done
 }
 
-# Known clients: "C<US>MAC<US>ip<US>online(0|1)<US>iface<US>announced name".
-# GL: its client list (it keeps offline devices too).
-host_clients() {
+# ---- GL.iNet firmware: Tailscale is set up on GL's Tailscale page (uci).
+gl_exit_cfg() {
+	[ "$(uci -q get tailscale.settings.enabled)" = 1 ] && X_ENABLED=1 || X_ENABLED=0
+	X_IP=$(uci -q get tailscale.settings.exit_node_ip)
+}
+
+# Clients-page renames first, then named DHCP reservations (the first match
+# wins in collect_devices).
+gl_names() {
+	local i=0 m a
+	while uci -q get "gl-client.@client[$i]" >/dev/null; do
+		m=$(uci -q get "gl-client.@client[$i].mac")
+		a=$(uci -q get "gl-client.@client[$i].alias")
+		valid_mac "$m" && [ -n "$a" ] && printf 'N%s%s%s%s\n' "$US" "$m" "$US" "$a"
+		i=$((i + 1))
+	done
+	dhcp_host_names
+}
+
+# GL's client list (it keeps offline devices too).
+gl_clients() {
 	local raw=$TMPD/gl-clients.json mac ip on ifc nm
 	ubus call gl-clients list > "$raw" 2>/dev/null || return 0
 	for mac in $(jsonfilter -i "$raw" -e '@.clients.*.mac' 2>/dev/null); do
@@ -112,6 +141,99 @@ host_clients() {
 		printf 'C%s%s%s%s%s%s%s%s%s%s\n' "$US" "$mac" "$US" "$ip" "$US" "$on" "$US" "$ifc" "$US" "$nm"
 	done
 }
+
+# GL sets up the firewall for Tailscale itself.
+gl_firewall() { return 0; }
+
+# ---- Plain OpenWrt: Tailscale is set up with the tailscale command
+# (tailscale up / tailscale set --exit-node=...), so the exit node is read from
+# Tailscale's status when it is needed.
+owrt_exit_cfg() {
+	X_IP=
+	if pidof tailscaled >/dev/null ||
+		{ [ -x /etc/init.d/tailscale ] && /etc/init.d/tailscale enabled; }; then
+		X_ENABLED=1
+	else
+		X_ENABLED=0
+	fi
+}
+
+owrt_names() { dhcp_host_names; }
+
+# Devices the router sees on the LAN now (neighbour table; reachable = online),
+# plus every DHCP lease, with the name the device announced.
+owrt_clients() {
+	local lan leases
+	lan=$(lan_dev)
+	leases=$(uci -q get dhcp.@dnsmasq[0].leasefile)
+	{
+		ip -4 neigh show dev "$lan" 2>/dev/null | sed 's/^/A /'
+		[ -r "${leases:=/tmp/dhcp.leases}" ] && sed 's/^/L /' "$leases"
+	} | awk -v US="$US" '
+	# A <ip> lladdr <mac> [router] <STATE>    L <expiry> <mac> <ip> <name|*> <id>
+	function add(m) { if (!(m in seen)) { seen[m] = 1; ord[++n] = m } }
+	$1 == "A" && $3 == "lladdr" {
+		m = toupper($4); if (m !~ /^([0-9A-F][0-9A-F]:){5}[0-9A-F][0-9A-F]$/) next
+		st = $NF; on = (st == "REACHABLE" || st == "DELAY" || st == "PROBE" || st == "PERMANENT")
+		if (!(m in nip) || on) nip[m] = $2
+		if (on) up[m] = 1
+		add(m); next }
+	$1 == "L" {
+		m = toupper($3); if (m !~ /^([0-9A-F][0-9A-F]:){5}[0-9A-F][0-9A-F]$/) next
+		lip[m] = $4; if ($5 != "*") nm[m] = $5
+		add(m); next }
+	END {
+		for (i = 1; i <= n; i++) {
+			m = ord[i]
+			printf "C%s%s%s%s%s%d%s%s%s\n", US, m, US, ((m in nip) ? nip[m] : lip[m]), US, (m in up), US, US, nm[m]
+		}
+	}'
+}
+
+# Stock OpenWrt does not route LAN traffic to tailscale0 by itself: it needs a
+# firewall zone covering tailscale0 (by device or by an interface on it), with
+# masquerading, and a forwarding from the LAN zone to it.
+owrt_firewall() {
+	local ifs
+	ifs=$(uci -q show network | sed -n "s/^network\.\([^.]*\)\.device='tailscale[0-9+*]*'\$/\1/p" | tr '\n' ' ')
+	uci -q show firewall | awk -F= -v ifs=" $ifs " '
+	{
+		split($1, k, "."); s = k[2]; o = k[3]; v = $2; gsub(/\047/, "", v)
+		if (o == "") { type[s] = v; next }
+		n = split(v, a, " ")
+		if (o == "name") name[s] = v
+		else if (o == "masq") masq[s] = v
+		else if (o == "src") src[s] = v
+		else if (o == "dest") dst[s] = v
+		else if (o == "device") { for (i = 1; i <= n; i++) if (a[i] ~ /^tailscale(0|\+|\*)$/) ts[s] = 1 }
+		else if (o == "network") {
+			for (i = 1; i <= n; i++) {
+				if (index(ifs, " " a[i] " ")) ts[s] = 1
+				if (a[i] == "lan") lanz[s] = 1
+			}
+		}
+	}
+	END {
+		for (s in ts) if (type[s] == "zone" && masq[s] == "1") tz[name[s]] = 1
+		for (s in lanz) if (type[s] == "zone") lz[name[s]] = 1
+		for (s in type) if (type[s] == "forwarding" && (src[s] in lz) && (dst[s] in tz)) ok = 1
+		exit !ok
+	}'
+}
+
+if [ -f /etc/glversion ]; then
+	HOST=gl HOST_EXIT_WHERE="GL's Tailscale page" HOST_ANCHOR=6000 HOST_EXIT_LIVE=
+	host_exit_cfg() { gl_exit_cfg; }
+	host_names() { gl_names; }
+	host_clients() { gl_clients; }
+	host_firewall() { gl_firewall; }
+else
+	HOST=openwrt HOST_EXIT_WHERE="this router" HOST_ANCHOR= HOST_EXIT_LIVE=1
+	host_exit_cfg() { owrt_exit_cfg; }
+	host_names() { owrt_names; }
+	host_clients() { owrt_clients; }
+	host_firewall() { owrt_firewall; }
+fi
 
 with_lock() {
 	mkdir -p "$RUN_DIR"
@@ -155,7 +277,7 @@ policy_of() {
 }
 
 exit_node_set() { host_exit_cfg; [ "$X_ENABLED" = 1 ] && [ -n "$X_IP" ]; }
-anchor_present() { ip -4 rule show pref $GL_ANCHOR 2>/dev/null | grep -q .; }
+anchor_present() { [ -n "$HOST_ANCHOR" ] && ip -4 rule show pref "$HOST_ANCHOR" 2>/dev/null | grep -q .; }
 ts_rule_pref() { ip -4 rule | awk -F: '$2 ~ /^[[:space:]]*from all lookup '$TS_TABLE'[[:space:]]*$/ {print $1; exit}'; }
 
 # ---------------------------------------------------------------- nftables
@@ -207,10 +329,10 @@ del_rules() {
 add_rules() {
 	local bypass
 	if anchor_present; then
-		bypass="goto $GL_ANCHOR"
+		bypass="goto $HOST_ANCHOR"
 	else
 		bypass="lookup main"
-		log "warning: GL policy rule $GL_ANCHOR missing, direct devices use 'lookup main'"
+		[ -n "$HOST_ANCHOR" ] && log "warning: GL policy rule $HOST_ANCHOR missing, direct devices use 'lookup main'"
 	fi
 	# Always route tailnet destinations of direct devices to tailscale0, so they
 	# never leak to the WAN; with tailnet_access=0 the nft forward chain drops them.
@@ -221,7 +343,10 @@ add_rules() {
 		ip -4 rule add pref $P_RTR iif lo $bypass
 	fi
 	if [ "$(cfg killswitch 0)" = 1 ]; then
-		if exit_node_set; then
+		# Where the exit node is only known from a running Tailscale (plain
+		# OpenWrt), the kill switch is on whenever it is asked for: at boot
+		# Tailscale is not up yet, and that is when it matters most.
+		if [ -n "$HOST_EXIT_LIVE" ] || exit_node_set; then
 			ip -4 rule add pref $P_KILL fwmark $M_TS/$M_TS unreachable
 		else
 			log "kill switch requested but no exit node is set; not enabling it"
@@ -337,22 +462,24 @@ has_pref() { case "$PREFS" in *" $1 "*) return 0 ;; esac; return 1; }
 collect_exit() {
 	local js=$TMPD/tailscale.json id
 	host_exit_cfg
-	X_CONFIGURED=0; [ "$X_ENABLED" = 1 ] && [ -n "$X_IP" ] && X_CONFIGURED=1
 	X_ONLINE=0; X_NAME=; X_BACKEND=; X_STATE=online
 	if [ "$X_ENABLED" != 1 ]; then
 		X_STATE=off
-	elif [ -z "$X_IP" ]; then
+	elif [ -z "$X_IP" ] && [ -z "$HOST_EXIT_LIVE" ]; then
 		X_STATE=no_exit_node
 	elif ! pidof tailscaled >/dev/null; then
 		X_STATE=not_running
 	else
 		# tailscaled can be slow to answer while reconnecting; a missing answer
 		# is "no_answer", never "offline"
-		timeout 8 tailscale status --json > "$js" 2>/dev/null
+		with_timeout 8 tailscale status --json > "$js" 2>/dev/null
 		X_BACKEND=$(jsonfilter -i "$js" -e '@.BackendState' 2>/dev/null)
 		if [ -z "$X_BACKEND" ]; then
 			X_STATE=no_answer
 		else
+			# the exit node's IPv4 address, from Tailscale itself
+			[ -n "$HOST_EXIT_LIVE" ] && X_IP=$(jsonfilter -i "$js" -e '@.ExitNodeStatus.TailscaleIPs[*]' 2>/dev/null |
+				sed -n 's#^\([0-9][0-9.]*\)/32$#\1#p' | head -n1)
 			[ "$(jsonfilter -i "$js" -e '@.ExitNodeStatus.Online')" = true ] && X_ONLINE=1
 			id=$(jsonfilter -i "$js" -e '@.ExitNodeStatus.ID' 2>/dev/null)
 			case "$id" in
@@ -360,15 +487,18 @@ collect_exit() {
 				*) X_NAME=$(jsonfilter -i "$js" -e "@.Peer[@.ID='$id'].HostName" 2>/dev/null | head -n1) ;;
 			esac
 			if [ "$X_BACKEND" != Running ]; then X_STATE=not_ready
+			elif [ -z "$X_IP" ]; then X_STATE=no_exit_node
 			elif [ "$X_ONLINE" != 1 ]; then X_STATE=offline
 			fi
 		fi
 	fi
+	X_CONFIGURED=0; [ "$X_ENABLED" = 1 ] && [ -n "$X_IP" ] && X_CONFIGURED=1
+	return 0
 }
 
 # Settings, health checks and warnings -> S_*, H_*, X_* variables and $TMPD/warn
 collect_status() {
-	local p exit_label last_ours
+	local p exit_label last_ours fallback
 	S_ENABLED=$(cfg enabled 0); S_DEFAULT=$(cfg default_policy tailscale)
 	S_TAILNET=$(cfg tailnet_access 1); S_RTR=$(cfg router_direct 0); S_KILL=$(cfg killswitch 0)
 	: > "$TMPD/warn"
@@ -379,9 +509,10 @@ collect_status() {
 	for p in $OUR_PREFS; do has_pref "$p" && H_RULES="$H_RULES $p"; done
 	H_TABLE=0; nft list table inet $NFT_TABLE >/dev/null 2>&1 && H_TABLE=1
 	H_TSPREF=$(echo "$RULES_TXT" | awk -F: '$2 ~ /^[[:space:]]*from all lookup '$TS_TABLE'[[:space:]]*$/ {print $1; exit}')
-	H_ANCHOR=0; has_pref $GL_ANCHOR && H_ANCHOR=1
+	H_ANCHOR=0; [ -n "$HOST_ANCHOR" ] && has_pref "$HOST_ANCHOR" && H_ANCHOR=1
 	[ "$S_RTR" = 1 ] && last_ours=$P_RTR || last_ours=$P_BYPASS
 	H_ORDER=0; [ -n "$H_TSPREF" ] && [ "$H_TSPREF" -gt "$last_ours" ] && H_ORDER=1
+	H_FW=0; host_firewall && H_FW=1
 
 	collect_exit
 
@@ -391,18 +522,24 @@ collect_status() {
 		[ "$H_TABLE" = 1 ] || warn "Device marking table is not loaded."
 		[ -n "${H_RULES# }" ] || warn "Routing rules are not installed."
 		[ -n "$H_TSPREF" ] && [ "$H_ORDER" != 1 ] && warn "Tailscale's routing rule moved ahead of ours; toggles have no effect."
-		[ "$H_ANCHOR" = 1 ] || warn "GL policy rule $GL_ANCHOR is missing; direct devices use the main table."
+		[ -n "$HOST_ANCHOR" ] && [ "$H_ANCHOR" != 1 ] && warn "GL policy rule $HOST_ANCHOR is missing; direct devices use the main table."
+		[ "$H_FW" = 1 ] || warn "The firewall doesn't let LAN traffic out through Tailscale (tailscale0 needs a zone with masquerading and a forwarding from lan), so devices set to Tailscale have no internet."
 	fi
 	exit_label=${X_NAME:-$X_IP}
+	# with the kill switch rule in place, devices set to Tailscale never fall
+	# back to the regular internet
+	if has_pref $P_KILL; then fallback="have no internet (kill switch)"; else fallback="use the regular internet"; fi
 	case "$X_STATE" in
-		off) warn "Tailscale is turned off on $HOST_EXIT_WHERE, so every device uses the regular internet." ;;
-		no_exit_node) warn "No exit node is set on $HOST_EXIT_WHERE, so devices set to Tailscale use the regular internet." ;;
-		not_running) warn "Tailscale is enabled but not running yet, so devices set to Tailscale use the regular internet for now." ;;
+		off)
+			if has_pref $P_KILL; then warn "Tailscale is turned off on $HOST_EXIT_WHERE, so devices set to Tailscale have no internet (kill switch)."
+			else warn "Tailscale is turned off on $HOST_EXIT_WHERE, so every device uses the regular internet."; fi ;;
+		no_exit_node) warn "No exit node is set on $HOST_EXIT_WHERE, so devices set to Tailscale $fallback." ;;
+		not_running) warn "Tailscale is enabled but not running yet, so devices set to Tailscale $fallback for now." ;;
 		no_answer) warn "Couldn't read Tailscale's status (it may be busy reconnecting). Routing rules are unaffected." ;;
 		not_ready) warn "Tailscale is still connecting ($X_BACKEND)." ;;
 		offline) warn "Exit node $exit_label is offline: devices set to Tailscale have no internet until it comes back." ;;
 	esac
-	[ "$S_KILL" = 1 ] && [ "$X_CONFIGURED" != 1 ] && warn "Kill switch is inactive because no exit node is set."
+	[ -z "$HOST_EXIT_LIVE" ] && [ "$S_KILL" = 1 ] && [ "$X_CONFIGURED" != 1 ] && warn "Kill switch is inactive because no exit node is set."
 	S_HEALTHY=0; [ "$S_ENABLED" = 1 ] && [ ! -s "$TMPD/warn" ] && S_HEALTHY=1
 	return 0
 }
@@ -469,6 +606,7 @@ status_json() {
 	collect_status
 	need_json
 	json_init
+	json_add_string host "$HOST"
 	json_add_boolean enabled "$S_ENABLED"
 	json_add_string default_policy "$S_DEFAULT"
 	json_add_boolean tailnet_access "$S_TAILNET"
@@ -483,7 +621,9 @@ status_json() {
 	[ -n "$H_TSPREF" ] && json_add_int ts_rule_pref "$H_TSPREF"
 	json_add_boolean gl_anchor "$H_ANCHOR"
 	json_add_boolean order_ok "$H_ORDER"
+	json_add_boolean firewall_ok "$H_FW"
 	json_add_object exit_node
+	json_add_string where "$HOST_EXIT_WHERE"
 	json_add_boolean ts_enabled "$X_ENABLED"
 	json_add_boolean configured "$X_CONFIGURED"
 	json_add_string ip "$X_IP"
@@ -555,7 +695,13 @@ status_text() {
 	else
 		ok "!!" "tailscale rule pref $H_TSPREF is not after ours - toggles ineffective"
 	fi
-	if [ "$H_ANCHOR" = 1 ]; then ok ok "GL policy rule $GL_ANCHOR present (direct devices use goto $GL_ANCHOR)"; else ok "!!" "GL policy rule $GL_ANCHOR missing (direct devices use lookup main)"; fi
+	if [ -z "$HOST_ANCHOR" ]; then ok ok "direct devices use the main routing table"
+	elif [ "$H_ANCHOR" = 1 ]; then ok ok "GL policy rule $HOST_ANCHOR present (direct devices use goto $HOST_ANCHOR)"
+	else ok "!!" "GL policy rule $HOST_ANCHOR missing (direct devices use lookup main)"; fi
+	if [ "$HOST" = openwrt ]; then
+		if [ "$H_FW" = 1 ]; then ok ok "firewall forwards LAN traffic to tailscale0"
+		else ok "!!" "firewall has no zone for tailscale0 with masquerading and a forwarding from lan"; fi
+	fi
 	case "$X_STATE" in
 		online) ok ok "exit node ${X_NAME:-$X_IP} online" ;;
 		off|no_exit_node) mark="--" ;;
@@ -589,9 +735,13 @@ cmd_devices() {
 }
 
 cmd_uninstall() {
-	# Installed as a package: let opkg remove it (its prerm/postrm clean up)
-	if opkg status "$PKG" 2>/dev/null | grep -q '^Status:.* installed'; then
+	# Installed as a package: let the package manager remove it (the
+	# package's own scripts clean up)
+	if command -v opkg >/dev/null && opkg status "$PKG" 2>/dev/null | grep -q '^Status:.* installed'; then
 		exec opkg remove "$PKG"
+	fi
+	if command -v apk >/dev/null && apk info -e "$PKG" >/dev/null 2>&1; then
+		exec apk del "$PKG"
 	fi
 	/etc/init.d/ts-devices disable 2>/dev/null
 	with_lock do_clear

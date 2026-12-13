@@ -1,9 +1,9 @@
 #!/bin/sh
 [ -n "$IPKG_INSTROOT" ] && exit 0
 
-# On upgrade opkg keeps the user's settings and drops the packaged defaults
-# next to them as ts_devices-opkg; those defaults are not needed.
-rm -f /etc/config/ts_devices-opkg
+# On upgrade the package manager keeps the user's settings and drops the packaged defaults
+# next to them (ts_devices-opkg, ts_devices.apk-new); those are not needed.
+rm -f /etc/config/ts_devices-opkg /etc/config/ts_devices.apk-new
 
 /etc/init.d/ts-devices enable
 /etc/init.d/ts-devices restart >/dev/null 2>&1
@@ -12,5 +12,9 @@ rm -f /etc/config/ts_devices-opkg
 # LuCI) and have them notice.
 sh /usr/share/ts-devices/deploy.sh deploy
 
-echo "ts-devices installed: GL admin panel > Applications > Tailscale Devices (LuCI: Services > Tailscale Devices)"
+if [ -f /etc/glversion ]; then
+	echo "ts-devices installed: GL admin panel > Applications > Tailscale Devices (LuCI: Services > Tailscale Devices)"
+else
+	echo "ts-devices installed: LuCI > Services > Tailscale Devices, or run 'ts-devices status'"
+fi
 exit 0

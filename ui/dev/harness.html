@@ -1,7 +1,8 @@
 <!doctype html>
 <!-- Development harness for the shared UI core: fake data, no router needed.
      Serve the repo root (python3 -m http.server) and open /ui/dev/harness.html.
-     Query: ?theme=dark  ?slow=1 (slow status)  ?fail=1 (set_* return an error) -->
+     Query: ?theme=dark  ?slow=1 (slow status)  ?fail=1 (set_* return an error)
+            ?host=openwrt (plain OpenWrt)  ?noexit=1 (no exit node chosen) -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ts-devices core harness</title>
@@ -33,6 +34,15 @@ var state = {
     { mac: 'AA:BB:CC:10:00:06', ip: '10.9.9.9', name: 'Guest tablet', online: false, iface: '', policy: 'direct', explicit: false, private_mac: false, on_lan: false }
   ]
 };
+var host = q.get('host') === 'openwrt' ? 'openwrt' : 'gl';
+state.status.host = host;
+state.status.health.firewall_ok = true;
+state.status.health.exit_node.where = host === 'gl' ? "GL's Tailscale page" : 'this router';
+if (q.get('noexit')) {
+  Object.assign(state.status.health.exit_node, { configured: false, ip: '', online: false, name: '', state: 'no_exit_node' });
+  state.status.healthy = false;
+  state.status.warnings = ['No exit node is set on ' + state.status.health.exit_node.where + ', so devices set to Tailscale use the regular internet.'];
+}
 var log = [];
 function delay(v, ms) { return new Promise(function (ok) { setTimeout(function () { ok(JSON.parse(JSON.stringify(v))); }, ms); }); }
 function call(method, p) {

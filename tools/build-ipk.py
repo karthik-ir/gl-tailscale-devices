@@ -113,7 +113,7 @@ def main():
         "Architecture: all",
         "Installed-Size: %d" % size,
         "Maintainer: " + args.repo.split("/")[0],
-        "Description: Per-device Tailscale exit node switch for GL.iNet routers.",
+        "Description: Per-device Tailscale exit node switch for OpenWrt and GL.iNet routers.",
         " Adds Tailscale Devices to GL's admin panel and to LuCI.",
         "",
     ])

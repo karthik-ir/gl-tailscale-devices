@@ -263,6 +263,7 @@
       var st = S.status;
       if (!changed('settings', [st, S.savingConfig])) return;
       var en = exitNode();
+      var ksAllowed = en.configured || (st && st.host === 'openwrt');
       var bn = null;
       if (st) {
         if (st.healthy) {
@@ -292,10 +293,12 @@
           sw(st.tailnet_access, function (v) { setConfig('tailnet_access', v); }, busy || off, 'Direct devices can reach the tailnet')),
         row('Router traffic skips the exit node', 'Includes the router\'s DNS lookups, which every device relies on.',
           sw(st.router_direct, function (v) { setConfig('router_direct', v); }, busy || off, 'Router traffic skips the exit node')),
+        // On GL the engine only turns the kill switch on once an exit node is
+        // chosen; on plain OpenWrt it is on whenever asked for.
         row('Kill switch',
-          en.configured ? 'If the exit node route goes away, block Tailscale devices instead of using the regular internet.'
-                        : 'Needs an exit node set on the Tailscale page.',
-          sw(st.killswitch, function (v) { setConfig('killswitch', v); }, busy || off || !en.configured, 'Kill switch'))
+          ksAllowed ? 'If the exit node route goes away, block Tailscale devices instead of using the regular internet.'
+                    : 'Needs an exit node set on ' + (en.where || 'the Tailscale page') + '.',
+          sw(st.killswitch, function (v) { setConfig('killswitch', v); }, busy || off || !ksAllowed, 'Kill switch'))
       ])]);
     }
 
