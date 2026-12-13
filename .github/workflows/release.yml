@@ -24,14 +24,14 @@ jobs:
 
       - name: Check shell scripts
         run: |
-          for f in files/usr/bin/ts-devices files/etc/init.d/ts-devices pkg/* tools/*.sh; do
+          for f in files/usr/bin/ts-devices files/etc/init.d/ts-devices files/usr/share/ts-devices/deploy.sh files/usr/share/ts-devices/ui/luci/rpcd.sh pkg/* tools/*.sh; do
             sh -n "$f"
           done
 
       - name: Check the Lua adapter
         run: |
           sudo apt-get install -y --no-install-recommends lua5.3
-          luac5.3 -p files/usr/lib/oui-httpd/rpc/ts-devices
+          luac5.3 -p files/usr/share/ts-devices/ui/gl/rpc.lua
 
       - name: Check the built web page matches its sources
         run: tools/build-ui.sh --check

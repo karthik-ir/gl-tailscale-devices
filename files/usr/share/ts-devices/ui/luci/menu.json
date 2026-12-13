@@ -1,0 +1,13 @@
+{
+	"admin/services/ts-devices": {
+		"title": "Tailscale Devices",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "ts-devices/devices"
+		},
+		"depends": {
+			"acl": [ "luci-app-ts-devices" ]
+		}
+	}
+}

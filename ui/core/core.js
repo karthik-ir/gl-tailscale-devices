@@ -17,7 +17,9 @@
  *                      returns (err_msg). Default: a message above the list.
  *   options.theme      optional map of CSS variables, e.g.
  *                      {'--tsd-text': 'var(--text-regular)'}, applied to both
- *                      targets so the page follows the host's colours.
+ *                      targets so the page follows the host's colours. Text on
+ *                      the tinted boxes uses --tsd-info-text, --tsd-success-text
+ *                      and --tsd-warning-text when set (else the plain colours).
  *
  * All text goes in as text nodes; nothing is ever injected as HTML.
  * This file is a single expression that evaluates to the API above.
@@ -36,15 +38,15 @@
     'color:var(--tsd-text);font-size:14px}',
     '.tsd-root *{box-sizing:border-box}',
     '.tsd-root button{font:inherit}',
-    '.tsd-desc{display:flex;align-items:flex-start;gap:12px;padding:14px 15px;background-color:var(--tsd-info-bg);color:var(--tsd-info);border-radius:5px;line-height:1.5}',
+    '.tsd-desc{display:flex;align-items:flex-start;gap:12px;padding:14px 15px;background-color:var(--tsd-info-bg);color:var(--tsd-info-text,var(--tsd-info));border-radius:5px;line-height:1.5}',
     '.tsd-desc .tsd-i{flex-shrink:0;width:15px;height:15px;margin-top:3px;border:1.5px solid currentColor;border-radius:50%;font-size:10px;line-height:12px;text-align:center;font-weight:700;font-style:normal}',
     '.tsd-desc p{margin:0}',
     '.tsd-banner{margin-top:10px;padding:12px 15px;border-radius:5px;line-height:1.5}',
     '.tsd-banner p{margin:0}',
     '.tsd-banner p+p{margin-top:4px}',
-    '.tsd-banner.is-success{background-color:var(--tsd-success-bg);color:var(--tsd-success)}',
-    '.tsd-banner.is-warning{background-color:var(--tsd-warning-bg);color:var(--tsd-warning)}',
-    '.tsd-banner.is-error{background-color:var(--tsd-warning-bg);color:var(--tsd-warning)}',
+    '.tsd-banner.is-success{background-color:var(--tsd-success-bg);color:var(--tsd-success-text,var(--tsd-success))}',
+    '.tsd-banner.is-warning{background-color:var(--tsd-warning-bg);color:var(--tsd-warning-text,var(--tsd-warning))}',
+    '.tsd-banner.is-error{background-color:var(--tsd-warning-bg);color:var(--tsd-warning-text,var(--tsd-warning))}',
     '.tsd-config{margin:6px 0 0;padding:0;list-style:none}',
     '.tsd-config>li{min-height:50px;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 15px;border-bottom:1px solid var(--tsd-divider)}',
     '.tsd-config>li:last-child{border-bottom:none}',
@@ -76,7 +78,7 @@
     '.tsd-name{display:flex;align-items:center;flex-wrap:wrap;gap:6px;word-break:break-all}',
     '.tsd-meta{margin-top:3px;font-size:12px;color:var(--tsd-weak);word-break:break-all}',
     '.tsd-badge{display:inline-block;padding:0 6px;font-size:11px;line-height:18px;border-radius:9px;background-color:var(--tsd-badge-bg);color:var(--tsd-weak);white-space:nowrap}',
-    '.tsd-badge.is-warning{background-color:var(--tsd-warning-bg);color:var(--tsd-warning)}',
+    '.tsd-badge.is-warning{background-color:var(--tsd-warning-bg);color:var(--tsd-warning-text,var(--tsd-warning))}',
     '.tsd-dev-ctrl{display:flex;align-items:center;gap:10px;flex-shrink:0}',
     '.tsd-policy{min-width:62px;font-size:13px;text-align:right;color:var(--tsd-weak)}',
     '.tsd-policy.is-tailscale{color:var(--tsd-success)}',

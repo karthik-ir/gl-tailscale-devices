@@ -3,8 +3,6 @@
 
 rm -rf /var/run/ts-devices
 rm -f /var/lock/ts-devices.lock
-
-# Drop the cached RPC module from GL's web server (see postinst).
-pid=$(ubus call service list '{"name":"nginx"}' 2>/dev/null | jsonfilter -e '@.nginx.instances.*.pid' | head -n1)
-[ -n "$pid" ] && kill -HUP "$pid"
+# opkg leaves the (now empty) directories it created for the plugin
+rm -rf /usr/share/ts-devices
 exit 0

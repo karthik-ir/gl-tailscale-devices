@@ -4,7 +4,8 @@ Choose, device by device, which clients on your GL.iNet router go out through
 your **Tailscale exit node** and which use the **regular internet**, much like
 GL's VPN dashboard does for WireGuard and OpenVPN.
 
-It adds a page to GL's admin panel under **Applications → Tailscale Devices**:
+It adds a page to GL's admin panel under **Applications → Tailscale Devices**
+(and, if your router has LuCI, to **Services → Tailscale Devices** there too):
 one switch per device, plus a few global settings.
 
 ![Tailscale Devices page in GL's admin panel](docs/screenshot.png)
@@ -60,6 +61,9 @@ verifies its SHA-256 checksum and installs it with `opkg`. If the router isn't
 supported, it says why and changes nothing.
 
 Then open GL's admin panel and go to **Applications → Tailscale Devices**.
+If the router also runs LuCI (GL serves it on port 8080, sign in as `root`
+with the admin password), the same page is under **Services → Tailscale
+Devices**. The installer adds the page to each of the two that it finds.
 
 - **Upgrade:** run the same command again. Your settings are kept.
 - **Specific version:** `TSD_VERSION=v0.1.0 sh /tmp/tsd-install.sh`
@@ -118,9 +122,19 @@ its own pieces in front of that:
 - Optional rules **5263–5264** (router direct) and **5280** (kill switch).
 
 Everything is done by one script, `/usr/bin/ts-devices`: it applies the rules,
-runs the health checks and lists the devices (`status --json`, `devices --json`).
-The web page talks to a small Lua module that only passes calls to that script,
-so the logic exists once.
+runs the health checks and lists the devices (`status --json`, `devices --json`),
+so the logic exists once. The web page is one piece of plain JavaScript shared
+by both admin UIs; each UI has a thin adapter that passes its calls to the
+script:
+
+```
+GL admin panel ─ GL wrapper ─┐                                     ┌─ ip rules, nft table
+                             ├─ shared page ─ adapter ─ ts-devices ┤
+LuCI ─────────── LuCI wrapper┘                                     └─ GL / Tailscale (read only)
+```
+
+The adapters (a Lua module for GL, an rpcd script for LuCI) never build shell
+commands from request data; the script validates every value itself.
 
 ### What it never touches
 
@@ -145,8 +159,11 @@ that file too for a complete removal.
 | Path | What it is |
 |---|---|
 | `files/` | Files installed on the router, at their target paths |
+| `files/usr/bin/ts-devices` | The engine: rules, health checks, JSON output |
+| `files/usr/share/ts-devices/ui/` | The web pages and adapters of each admin UI. `deploy.sh` copies the ones for the admin UIs the router has into place |
 | `ui/core/core.js` | The page itself: plain JavaScript, no framework, shared by every host |
 | `ui/gl/wrapper.js` | GL's wrapper: GL's title and cards, GL's RPC call and theme colours |
+| `ui/luci/wrapper.js` | LuCI's wrapper: a LuCI view, rpcd calls, LuCI's theme colours |
 | `ui/dev/harness.html` | Try the page with fake data in a browser, no router needed |
 | `pkg/` | Package scripts, the shared compatibility check and the one-line installer |
 | `tools/build-ipk.py` | Build `dist/ts-devices.ipk` and `dist/install.sh` (needs Python 3) |

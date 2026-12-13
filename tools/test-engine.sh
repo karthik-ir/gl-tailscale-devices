@@ -30,6 +30,17 @@ check "status runs" "ssh -o BatchMode=yes -o LogLevel=ERROR $ROUTER 'ts-devices 
 check "devices runs" "ssh -o BatchMode=yes -o LogLevel=ERROR $ROUTER 'ts-devices devices' | grep -q MAC"
 check "unknown option is refused" "! ssh -o BatchMode=yes -o LogLevel=ERROR $ROUTER 'ts-devices status --nope'"
 
+echo "LuCI adapter (rpcd)"
+if r '[ -x /usr/libexec/rpcd/ts-devices ]'; then
+	check "lists its methods as JSON" "ssh -o BatchMode=yes -o LogLevel=ERROR $ROUTER '/usr/libexec/rpcd/ts-devices list' | jq -e 'keys == [\"get_devices\",\"get_status\",\"set_config\",\"set_device\"]'"
+	check "ubus object is registered" "ssh -o BatchMode=yes -o LogLevel=ERROR $ROUTER 'ubus list ts-devices' | grep -q ts-devices"
+	check "get_status through ubus matches the engine" "[ \"\$(ssh -o BatchMode=yes -o LogLevel=ERROR $ROUTER 'ubus call ts-devices get_status' | jq -S .)\" = \"\$(ssh -o BatchMode=yes -o LogLevel=ERROR $ROUTER 'ts-devices status --json' | jq -S .)\" ]"
+	check "bad MAC is refused with an error object" "ssh -o BatchMode=yes -o LogLevel=ERROR $ROUTER 'echo {\\\"mac\\\":\\\"nope\\\",\\\"policy\\\":\\\"direct\\\"} | /usr/libexec/rpcd/ts-devices call set_device' | jq -e '.err_code == -1'"
+	check "shell text in a value is never run" "ssh -o BatchMode=yes -o LogLevel=ERROR $ROUTER 'echo {\\\"mac\\\":\\\"x; touch /tmp/tsd-pwn\\\",\\\"policy\\\":\\\"direct\\\"} | /usr/libexec/rpcd/ts-devices call set_device >/dev/null; [ ! -e /tmp/tsd-pwn ]'"
+else
+	echo "  (not installed: skipped)"
+fi
+
 echo "exit-node states (fake tailscale/uci, nothing is changed)"
 T=$(mktemp)
 trap 'rm -f "$T"' EXIT

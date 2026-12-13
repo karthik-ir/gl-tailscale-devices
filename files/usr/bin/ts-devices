@@ -32,8 +32,7 @@ STATE=$RUN_DIR/state
 LOCK=/var/lock/ts-devices.lock
 
 QUIET=
-FILES="/usr/bin/ts-devices /etc/init.d/ts-devices /etc/config/ts_devices /lib/upgrade/keep.d/ts-devices
-/usr/lib/oui-httpd/rpc/ts-devices /usr/share/oui/menu.d/tsdevices.json /www/views/gl-sdk4-ui-tsdevices.common.js.gz"
+FILES="/usr/bin/ts-devices /etc/init.d/ts-devices /etc/config/ts_devices /lib/upgrade/keep.d/ts-devices"
 
 log() { logger -t "$PKG" "$*"; [ -n "$QUIET" ] || echo "$*"; }
 die() { logger -t "$PKG" "error: $*"; echo "error: $*" >&2; exit 1; }
@@ -596,16 +595,12 @@ cmd_uninstall() {
 	fi
 	/etc/init.d/ts-devices disable 2>/dev/null
 	with_lock do_clear
-	had_rpc=; [ -f /usr/lib/oui-httpd/rpc/ts-devices ] && had_rpc=1
+	# the web pages for every admin UI, then the plugin's own files
+	[ -f /usr/share/ts-devices/deploy.sh ] && sh /usr/share/ts-devices/deploy.sh undeploy
 	for f in $FILES; do rm -f "$f"; done
+	rm -rf /usr/share/ts-devices
 	rm -f "$LOCK"
-	# oui-httpd caches loaded RPC modules per nginx worker; drop the cached copy
-	# (GL's nginx init has no reload_service; SIGHUP the master = graceful reload)
-	if [ -n "$had_rpc" ]; then
-		pid=$(ubus call service list '{"name":"nginx"}' | jsonfilter -e '@.nginx.instances.*.pid' | head -n1)
-		[ -n "$pid" ] && kill -HUP "$pid"
-	fi
-	echo "uninstalled: removed $(echo $FILES | wc -w) paths (if present), rules and nft table"
+	echo "uninstalled: removed the plugin's files, web pages, rules and nft table"
 }
 
 usage() {
