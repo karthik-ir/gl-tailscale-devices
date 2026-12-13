@@ -22,7 +22,8 @@
 | `tools/openwrt-docker.sh` | Stock OpenWrt and a LAN client in Docker, for end-to-end tests |
 | `tools/snapshot.sh` | Record the router's state, to compare before and after an install |
 | `tools/rpc.sh` | Call the plugin's RPC methods on the router, for testing |
-| `.github/workflows/release.yml` | CI: checks and builds on every push; a `v*` tag publishes a release |
+| `tools/release-version.sh` | Decides in CI whether a run publishes a release, and its version |
+| `.github/workflows/release.yml` | CI: checks and builds on every push; publishes releases (see [Releasing](#releasing)) |
 
 ## Changing the page
 
@@ -60,6 +61,26 @@ a few query options:
 
 ## Releasing
 
-Push a tag such as `v0.2.0`. GitHub Actions then builds the `.ipk`, the
-`.apk` and the installer, and publishes them with their checksums as a
-GitHub release.
+Releases are automatic. When a pull request is merged into `main`, CI
+publishes a new GitHub release containing:
+- the `.ipk` and the `.apk`
+- the one-line installer
+- their checksums
+
+It only releases if something that goes into the package changed since the
+last release: `files/`, `pkg/` or the package build scripts. A docs-only or
+CI-only merge publishes nothing.
+
+The version is the last release's, one step up. Choose the step with a
+label on the pull request before you merge it:
+
+| Label | Example step |
+|---|---|
+| none | `v0.2.0` → `v0.2.1` |
+| `release:minor` | `v0.2.1` → `v0.3.0` |
+| `release:major` | `v0.3.0` → `v1.0.0` |
+| `release:skip` | no release |
+
+To release a specific version by hand, push a tag such as `v1.2.3`. Every
+other push to `main` without a package change, and every pull request,
+only builds and checks.
