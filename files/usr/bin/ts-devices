@@ -40,7 +40,12 @@ die() { logger -t "$PKG" "error: $*"; echo "error: $*" >&2; exit 1; }
 
 cfg() { v=$(uci -q get "$CONF.global.$1") && [ -n "$v" ] && echo "$v" || echo "$2"; }
 
-valid_mac() { echo "$1" | grep -qiE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'; }
+valid_mac() {
+	case "$1" in
+		[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]) return 0 ;;
+	esac
+	return 1
+}
 lower() { echo "$1" | tr 'A-F' 'a-f'; }
 upper() { echo "$1" | tr 'a-f' 'A-F'; }
 sect_of() { echo "m_$(lower "$1" | tr -d ':')"; }
@@ -49,6 +54,64 @@ lan_dev() {
 	d=$(cfg lan_dev br-lan)
 	echo "$d" | grep -qE '^[A-Za-z0-9_.-]{1,15}$' || die "invalid lan_dev '$d'"
 	echo "$d"
+}
+
+# Field separator for the temporary record files: a control character that
+# never appears in names, so empty fields survive `read`.
+US=$(printf '\037')
+TMPD=
+mktmp() {
+	TMPD=$(mktemp -d /tmp/ts-devices.XXXXXX) || die "cannot create a temp dir"
+	trap 'rm -rf "$TMPD"' EXIT
+}
+
+# ---------------------------------------------------------------- host providers
+# Everything the engine reads from the router's own configuration (read-only).
+# These are the only firmware-specific parts: another firmware gets its own
+# versions of the three functions, and nothing else changes.
+HOST_EXIT_WHERE="GL's Tailscale page"
+
+# Is Tailscale switched on and which exit node is chosen? -> X_ENABLED (0|1), X_IP
+host_exit_cfg() {
+	[ "$(uci -q get tailscale.settings.enabled)" = 1 ] && X_ENABLED=1 || X_ENABLED=0
+	X_IP=$(uci -q get tailscale.settings.exit_node_ip)
+}
+
+# Names the user gave devices in the router's UI: "N<US>MAC<US>name" lines.
+# GL: Clients-page renames first, then named DHCP reservations (the first
+# match wins in collect_devices).
+host_names() {
+	local i=0 m a
+	while uci -q get "gl-client.@client[$i]" >/dev/null; do
+		m=$(uci -q get "gl-client.@client[$i].mac")
+		a=$(uci -q get "gl-client.@client[$i].alias")
+		valid_mac "$m" && [ -n "$a" ] && printf 'N%s%s%s%s\n' "$US" "$m" "$US" "$a"
+		i=$((i + 1))
+	done
+	i=0
+	while uci -q get "dhcp.@host[$i]" >/dev/null; do
+		a=$(uci -q get "dhcp.@host[$i].name")
+		[ -n "$a" ] && for m in $(uci -q get "dhcp.@host[$i].mac"); do
+			valid_mac "$m" && printf 'N%s%s%s%s\n' "$US" "$m" "$US" "$a"
+		done
+		i=$((i + 1))
+	done
+}
+
+# Known clients: "C<US>MAC<US>ip<US>online(0|1)<US>iface<US>announced name".
+# GL: its client list (it keeps offline devices too).
+host_clients() {
+	local raw=$TMPD/gl-clients.json mac ip on ifc nm
+	ubus call gl-clients list > "$raw" 2>/dev/null || return 0
+	for mac in $(jsonfilter -i "$raw" -e '@.clients.*.mac' 2>/dev/null); do
+		valid_mac "$mac" || continue
+		ip=; on=; ifc=; nm=
+		# jsonfilter prints shell-quoted assignments, safe to eval
+		eval "$(jsonfilter -i "$raw" -e "ip=@.clients[\"$mac\"].ip" -e "on=@.clients[\"$mac\"].online" \
+			-e "ifc=@.clients[\"$mac\"].iface" -e "nm=@.clients[\"$mac\"].name" 2>/dev/null)"
+		[ "$on" = 1 ] || on=0
+		printf 'C%s%s%s%s%s%s%s%s%s%s\n' "$US" "$mac" "$US" "$ip" "$US" "$on" "$US" "$ifc" "$US" "$nm"
+	done
 }
 
 with_lock() {
@@ -92,9 +155,7 @@ policy_of() {
 	[ "$(cfg default_policy tailscale)" = direct ] && echo direct || echo tailscale
 }
 
-exit_node_set() {
-	[ "$(uci -q get tailscale.settings.enabled)" = 1 ] && [ -n "$(uci -q get tailscale.settings.exit_node_ip)" ]
-}
+exit_node_set() { host_exit_cfg; [ "$X_ENABLED" = 1 ] && [ -n "$X_IP" ]; }
 anchor_present() { ip -4 rule show pref $GL_ANCHOR 2>/dev/null | grep -q .; }
 ts_rule_pref() { ip -4 rule | awk -F: '$2 ~ /^[[:space:]]*from all lookup '$TS_TABLE'[[:space:]]*$/ {print $1; exit}'; }
 
@@ -264,85 +325,268 @@ cmd_option() {
 	with_lock do_apply
 }
 
-ok() { printf '  [%s] %s\n' "$1" "$2"; }
+# ---------------------------------------------------------------- state readers
+# One set of readers feeds both the text and the --json output.
+need_json() { . /usr/share/libubox/jshn.sh; }
 
-cmd_status() {
-	local lan tsp en online clients
-	lan=$(lan_dev)
-	load_devices
-	echo "Settings"
-	echo "  enabled:          $(cfg enabled 0)"
-	echo "  default policy:   $(cfg default_policy tailscale)"
-	echo "  tailnet access:   $(cfg tailnet_access 1) (for direct devices)"
-	echo "  router direct:    $(cfg router_direct 0)"
-	echo "  kill switch:      $(cfg killswitch 0)"
-	echo "Health"
-	if nft list table inet $NFT_TABLE >/dev/null 2>&1; then ok ok "nft table inet $NFT_TABLE loaded"; else ok "--" "nft table inet $NFT_TABLE not loaded"; fi
-	for p in $OUR_PREFS; do
-		r=$(ip -4 rule show pref "$p")
-		[ -n "$r" ] && ok ok "rule $r"
-	done
-	tsp=$(ts_rule_pref)
-	if [ -z "$tsp" ]; then
-		ok "!!" "tailscale 'lookup $TS_TABLE' rule not found (tailscale down or no exit node)"
-	elif [ "$tsp" -gt $P_BYPASS ] && { [ "$(cfg router_direct 0)" != 1 ] || [ "$tsp" -gt $P_RTR ]; }; then
-		ok ok "tailscale rule pref $tsp comes after ours"
-	else
-		ok "!!" "tailscale rule pref $tsp is not after ours ($P_BYPASS) - toggles ineffective"
-	fi
-	if anchor_present; then ok ok "GL policy rule $GL_ANCHOR present (direct devices use goto $GL_ANCHOR)"; else ok "!!" "GL policy rule $GL_ANCHOR missing (direct devices use lookup main)"; fi
-	en=$(uci -q get tailscale.settings.exit_node_ip)
-	if [ "$(uci -q get tailscale.settings.enabled)" != 1 ]; then
-		ok "--" "Tailscale is turned off on GL's Tailscale page: every device uses the regular internet"
-	elif [ -z "$en" ]; then
-		ok "--" "no exit node set on GL's Tailscale page: 'tailscale' devices use the regular internet"
+warn() { echo "$1" >> "$TMPD/warn"; }
+has_pref() { case "$PREFS" in *" $1 "*) return 0 ;; esac; return 1; }
+
+# Where is Tailscale's exit node? -> X_STATE and friends. States: off (Tailscale
+# disabled on the router's page) | no_exit_node | not_running | no_answer
+# (status unreadable) | not_ready (backend not Running) | offline | online.
+collect_exit() {
+	local js=$TMPD/tailscale.json id
+	host_exit_cfg
+	X_CONFIGURED=0; [ "$X_ENABLED" = 1 ] && [ -n "$X_IP" ] && X_CONFIGURED=1
+	X_ONLINE=0; X_NAME=; X_BACKEND=; X_STATE=online
+	if [ "$X_ENABLED" != 1 ]; then
+		X_STATE=off
+	elif [ -z "$X_IP" ]; then
+		X_STATE=no_exit_node
 	elif ! pidof tailscaled >/dev/null; then
-		ok "!!" "tailscaled is not running: 'tailscale' devices use the regular internet for now"
+		X_STATE=not_running
 	else
-		# tailscaled can be slow to answer while reconnecting; don't call that "offline"
-		js=$(timeout 8 tailscale status --json 2>/dev/null)
-		online=$(echo "$js" | jsonfilter -e '@.ExitNodeStatus.Online' 2>/dev/null)
-		if [ -z "$js" ]; then ok "??" "couldn't read tailscale status (busy?); routing rules unaffected"
-		elif [ "$online" = true ]; then ok ok "exit node $en online"
-		else ok "!!" "exit node $en offline: 'tailscale' devices have no internet until it returns"
+		# tailscaled can be slow to answer while reconnecting; a missing answer
+		# is "no_answer", never "offline"
+		timeout 8 tailscale status --json > "$js" 2>/dev/null
+		X_BACKEND=$(jsonfilter -i "$js" -e '@.BackendState' 2>/dev/null)
+		if [ -z "$X_BACKEND" ]; then
+			X_STATE=no_answer
+		else
+			[ "$(jsonfilter -i "$js" -e '@.ExitNodeStatus.Online')" = true ] && X_ONLINE=1
+			id=$(jsonfilter -i "$js" -e '@.ExitNodeStatus.ID' 2>/dev/null)
+			case "$id" in
+				''|*[!A-Za-z0-9_-]*) ;;
+				*) X_NAME=$(jsonfilter -i "$js" -e "@.Peer[@.ID='$id'].HostName" 2>/dev/null | head -n1) ;;
+			esac
+			if [ "$X_BACKEND" != Running ]; then X_STATE=not_ready
+			elif [ "$X_ONLINE" != 1 ]; then X_STATE=offline
+			fi
 		fi
 	fi
-	echo "Devices (ARP neighbours on $lan, plus configured)"
-	clients=$RUN_DIR/clients.json
-	mkdir -p "$RUN_DIR"
-	ubus call gl-clients list > "$clients" 2>/dev/null
-	# Names given in GL's UI (read-only): Clients-page renames, then named
-	# DHCP reservations. "MAC name" per line; the first match wins.
-	renamed=$RUN_DIR/names
-	: > "$renamed"
-	i=0
-	while m=$(uci -q get "gl-client.@client[$i].mac"); do
-		a=$(uci -q get "gl-client.@client[$i].alias")
-		[ -n "$a" ] && echo "$(upper "$m") $a" >> "$renamed"
-		i=$((i + 1))
-	done
-	i=0
-	while uci -q get "dhcp.@host[$i]" >/dev/null; do
-		a=$(uci -q get "dhcp.@host[$i].name")
-		[ -n "$a" ] && for m in $(uci -q get "dhcp.@host[$i].mac"); do
-			echo "$(upper "$m") $a" >> "$renamed"
-		done
-		i=$((i + 1))
-	done
-	printf '  %-17s  %-15s  %-9s  %-9s  %s\n' MAC IP POLICY SOURCE NAME
+}
+
+# Settings, health checks and warnings -> S_*, H_*, X_* variables and $TMPD/warn
+collect_status() {
+	local p exit_label last_ours
+	S_ENABLED=$(cfg enabled 0); S_DEFAULT=$(cfg default_policy tailscale)
+	S_TAILNET=$(cfg tailnet_access 1); S_RTR=$(cfg router_direct 0); S_KILL=$(cfg killswitch 0)
+	: > "$TMPD/warn"
+
+	RULES_TXT=$(ip -4 rule 2>/dev/null)
+	PREFS=" $(echo "$RULES_TXT" | awk -F: '{printf "%s ", $1}') "
+	H_RULES=""
+	for p in $OUR_PREFS; do has_pref "$p" && H_RULES="$H_RULES $p"; done
+	H_TABLE=0; nft list table inet $NFT_TABLE >/dev/null 2>&1 && H_TABLE=1
+	H_TSPREF=$(echo "$RULES_TXT" | awk -F: '$2 ~ /^[[:space:]]*from all lookup '$TS_TABLE'[[:space:]]*$/ {print $1; exit}')
+	H_ANCHOR=0; has_pref $GL_ANCHOR && H_ANCHOR=1
+	[ "$S_RTR" = 1 ] && last_ours=$P_RTR || last_ours=$P_BYPASS
+	H_ORDER=0; [ -n "$H_TSPREF" ] && [ "$H_TSPREF" -gt "$last_ours" ] && H_ORDER=1
+
+	collect_exit
+
+	if [ "$S_ENABLED" != 1 ]; then
+		warn "Plugin is disabled: every device follows Tailscale's default routing."
+	else
+		[ "$H_TABLE" = 1 ] || warn "Device marking table is not loaded."
+		[ -n "${H_RULES# }" ] || warn "Routing rules are not installed."
+		[ -n "$H_TSPREF" ] && [ "$H_ORDER" != 1 ] && warn "Tailscale's routing rule moved ahead of ours; toggles have no effect."
+		[ "$H_ANCHOR" = 1 ] || warn "GL policy rule $GL_ANCHOR is missing; direct devices use the main table."
+	fi
+	exit_label=${X_NAME:-$X_IP}
+	case "$X_STATE" in
+		off) warn "Tailscale is turned off on $HOST_EXIT_WHERE, so every device uses the regular internet." ;;
+		no_exit_node) warn "No exit node is set on $HOST_EXIT_WHERE, so devices set to Tailscale use the regular internet." ;;
+		not_running) warn "Tailscale is enabled but not running yet, so devices set to Tailscale use the regular internet for now." ;;
+		no_answer) warn "Couldn't read Tailscale's status (it may be busy reconnecting). Routing rules are unaffected." ;;
+		not_ready) warn "Tailscale is still connecting ($X_BACKEND)." ;;
+		offline) warn "Exit node $exit_label is offline: devices set to Tailscale have no internet until it comes back." ;;
+	esac
+	[ "$S_KILL" = 1 ] && [ "$X_CONFIGURED" != 1 ] && warn "Kill switch is inactive because no exit node is set."
+	S_HEALTHY=0; [ "$S_ENABLED" = 1 ] && [ ! -s "$TMPD/warn" ] && S_HEALTHY=1
+	return 0
+}
+
+# Known devices with their effective policy -> $TMPD/devices, one line per
+# device, in display order (online first, then by name, then MAC):
+#   key1 key2 key3 MAC ip iface online policy explicit private_mac on_lan name
+# joined by $US. GL's client list plus every device that has an entry.
+collect_devices() {
+	local f=$TMPD def lan_ip lan_mask
+	def=$(cfg default_policy tailscale)
+	lan_ip=$(uci -q get network.lan.ipaddr | awk '{print $1}')
+	lan_mask=$(uci -q get network.lan.netmask)
+	. /lib/functions.sh
+	config_load "$CONF"
 	{
-		ip -4 neigh show dev "$lan" 2>/dev/null | awk '$2=="lladdr"{print $3, $1}'
-		for m in $ON_LIST $OFF_LIST; do echo "$m -"; done
-	} | awk '{m=tolower($1); if(!(m in s)){s[m]=$2; o[++n]=m} else if(s[m]=="-") s[m]=$2} END{for(i=1;i<=n;i++) print o[i], s[o[i]]}' | \
-	while read -r mac ip; do
-		pol=$(policy_of "$mac")
-		src=default
-		case " $ON_LIST $OFF_LIST " in *" $mac "*) src=explicit ;; esac
-		name=$(awk -v m="$(upper "$mac")" '$1 == m { sub(/^[^ ]+ /, ""); print; exit }' "$renamed")
-		[ -n "$name" ] || name=$(jsonfilter -i "$clients" -e "@.clients['$(upper "$mac")'].name" 2>/dev/null)
-		[ -n "$name" ] || name=$(uci -q get "$CONF.$(sect_of "$mac").name")
-		printf '  %-17s  %-15s  %-9s  %-9s  %s\n' "$(upper "$mac")" "$ip" "$pol" "$src" "$name"
-	done
+		host_names
+		config_foreach _explicit device
+		host_clients
+	} > "$f/records"
+	awk -v US="$US" -v def="$def" -v ipaddr="$lan_ip" -v netmask="$lan_mask" '
+	function ip2int(s,   p) {
+		if (s !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) return -1
+		split(s, p, ".")
+		return ((p[1] * 256 + p[2]) * 256 + p[3]) * 256 + p[4]
+	}
+	BEGIN {
+		FS = OFS = US
+		n = split(ipaddr, a, "/"); base = ip2int(a[1])
+		if (n == 2) mask = 4294967296 - 2 ^ (32 - a[2]); else mask = ip2int(netmask != "" ? netmask : "255.255.255.0")
+		block = 0   # 0 = LAN unknown: every address counts as LAN
+		if (base >= 0 && mask >= 0) { block = 4294967296 - mask; net = base - base % block }
+	}
+	# text from other places: no control characters; MACs upper-case
+	function txt(v) { gsub(/[[:cntrl:]]/, "", v); return v }
+	$1 == "N" && NF == 3 { m = toupper($2); if (!(m in nm)) nm[m] = txt($3); next }
+	$1 == "E" && NF == 4 { m = toupper($2); ep[m] = $3; en[m] = txt($4); next }
+	$1 == "C" && NF == 6 { m = toupper($2); if (m in known) next
+		known[m] = 1; ord[++cnt] = m; cip[m] = txt($3); con[m] = $4; cif[m] = txt($5); cnm[m] = txt($6); next }
+	END {
+		for (m in ep) if (!(m in known)) { known[m] = 1; ord[++cnt] = m }
+		for (i = 1; i <= cnt; i++) {
+			m = ord[i]
+			name = (m in nm) ? nm[m] : cnm[m]
+			if (name == "") name = en[m]
+			ip = cip[m]
+			lan = (ip == "" || block == 0 || (ip2int(ip) >= 0 && ip2int(ip) - ip2int(ip) % block == net)) ? 1 : 0
+			print (con[m] == 1 ? 0 : 1), (name == "" ? 1 : 0), tolower(name), m, ip, cif[m], (con[m] == 1 ? 1 : 0), \
+				((m in ep) ? ep[m] : def), ((m in ep) ? 1 : 0), (index("2367ABEF", substr(m, 2, 1)) > 0 ? 1 : 0), lan, name
+		}
+	}' "$f/records" | sort -t "$US" -k1,1 -k2,2 -k3,3 -k4,4 > "$f/devices"
+}
+_explicit() {
+	local mac policy name
+	config_get mac "$1" mac; config_get policy "$1" policy; config_get name "$1" name
+	valid_mac "$mac" || return 0
+	case "$policy" in tailscale|direct) ;; *) return 0 ;; esac
+	printf 'E%s%s%s%s%s%s\n' "$US" "$mac" "$US" "$policy" "$US" "$name"
+}
+
+# ---------------------------------------------------------------- output
+status_json() {
+	local p w
+	collect_status
+	need_json
+	json_init
+	json_add_boolean enabled "$S_ENABLED"
+	json_add_string default_policy "$S_DEFAULT"
+	json_add_boolean tailnet_access "$S_TAILNET"
+	json_add_boolean router_direct "$S_RTR"
+	json_add_boolean killswitch "$S_KILL"
+	json_add_boolean healthy "$S_HEALTHY"
+	json_add_object health
+	json_add_array rules
+	for p in $H_RULES; do json_add_int "" "$p"; done
+	json_close_array
+	json_add_boolean table_loaded "$H_TABLE"
+	[ -n "$H_TSPREF" ] && json_add_int ts_rule_pref "$H_TSPREF"
+	json_add_boolean gl_anchor "$H_ANCHOR"
+	json_add_boolean order_ok "$H_ORDER"
+	json_add_object exit_node
+	json_add_boolean ts_enabled "$X_ENABLED"
+	json_add_boolean configured "$X_CONFIGURED"
+	json_add_string ip "$X_IP"
+	json_add_boolean online "$X_ONLINE"
+	json_add_string name "$X_NAME"
+	json_add_string state "$X_STATE"
+	[ -n "$X_BACKEND" ] && json_add_string backend "$X_BACKEND"
+	json_close_object
+	json_close_object
+	json_add_array warnings
+	while IFS= read -r w; do [ -n "$w" ] && json_add_string "" "$w"; done < "$TMPD/warn"
+	json_close_array
+	json_dump
+}
+
+devices_json() {
+	local k1 k2 k3 mac ip iface online policy explicit priv lan name
+	collect_devices
+	need_json
+	json_init
+	json_add_array devices
+	while IFS=$US read -r k1 k2 k3 mac ip iface online policy explicit priv lan name; do
+		json_add_object ""
+		json_add_string mac "$mac"
+		json_add_string ip "$ip"
+		json_add_string name "$name"
+		json_add_boolean online "$online"
+		json_add_string iface "$iface"
+		json_add_string policy "$policy"
+		json_add_boolean explicit "$explicit"
+		json_add_boolean private_mac "$priv"
+		json_add_boolean on_lan "$lan"
+		json_close_object
+	done < "$TMPD/devices"
+	json_close_array
+	json_add_string default_policy "$(cfg default_policy tailscale)"
+	json_dump
+}
+
+ok() { printf '  [%s] %s\n' "$1" "$2"; }
+
+devices_text() {
+	local k1 k2 k3 mac ip iface online policy explicit priv lan name
+	collect_devices
+	printf '  %-17s  %-15s  %-7s  %-9s  %-9s  %s\n' MAC IP STATE POLICY SOURCE NAME
+	while IFS=$US read -r k1 k2 k3 mac ip iface online policy explicit priv lan name; do
+		printf '  %-17s  %-15s  %-7s  %-9s  %-9s  %s\n' "$mac" "${ip:--}" \
+			"$([ "$online" = 1 ] && echo online || echo offline)" "$policy" \
+			"$([ "$explicit" = 1 ] && echo explicit || echo default)" "$name"
+	done < "$TMPD/devices"
+}
+
+status_text() {
+	local p w mark
+	collect_status
+	echo "Settings"
+	echo "  enabled:          $S_ENABLED"
+	echo "  default policy:   $S_DEFAULT"
+	echo "  tailnet access:   $S_TAILNET (for direct devices)"
+	echo "  router direct:    $S_RTR"
+	echo "  kill switch:      $S_KILL"
+	echo "Health"
+	if [ "$H_TABLE" = 1 ]; then ok ok "nft table inet $NFT_TABLE loaded"; else ok "--" "nft table inet $NFT_TABLE not loaded"; fi
+	for p in $H_RULES; do ok ok "rule $(echo "$RULES_TXT" | grep "^$p:")"; done
+	if [ -z "$H_TSPREF" ]; then
+		ok "!!" "tailscale 'lookup $TS_TABLE' rule not found (tailscale down or no exit node)"
+	elif [ "$H_ORDER" = 1 ]; then
+		ok ok "tailscale rule pref $H_TSPREF comes after ours"
+	else
+		ok "!!" "tailscale rule pref $H_TSPREF is not after ours - toggles ineffective"
+	fi
+	if [ "$H_ANCHOR" = 1 ]; then ok ok "GL policy rule $GL_ANCHOR present (direct devices use goto $GL_ANCHOR)"; else ok "!!" "GL policy rule $GL_ANCHOR missing (direct devices use lookup main)"; fi
+	case "$X_STATE" in
+		online) ok ok "exit node ${X_NAME:-$X_IP} online" ;;
+		off|no_exit_node) mark="--" ;;
+		no_answer) mark="??" ;;
+		*) mark="!!" ;;
+	esac
+	if [ "$X_STATE" != online ]; then
+		# the exit-node warning is the last one the state added
+		ok "$mark" "$(tail -n1 "$TMPD/warn")"
+	fi
+	echo "Devices"
+	devices_text
+}
+
+cmd_status() {
+	mktmp
+	case "$1" in
+		--json) status_json ;;
+		'') status_text ;;
+		*) usage; exit 1 ;;
+	esac
+}
+
+cmd_devices() {
+	mktmp
+	case "$1" in
+		--json) devices_json ;;
+		'') devices_text ;;
+		*) usage; exit 1 ;;
+	esac
 }
 
 cmd_uninstall() {
@@ -369,7 +613,8 @@ usage() {
 usage: $PKG <command>
   apply                         (re)apply rules from /etc/config/$CONF
   clear                         remove all rules (router behaves as stock)
-  status                        settings, health checks and per-device policy
+  status [--json]               settings, health checks and per-device policy
+  devices [--json]              known devices with their effective policy
   set <MAC> tailscale|direct|default [name]
                                 choose a device's policy (default = follow default_policy)
   option <key> <value>          enabled|tailnet_access|router_direct|killswitch 0|1,
@@ -382,7 +627,8 @@ EOF
 case "$1" in
 	apply) with_lock do_apply ;;
 	clear) with_lock do_clear ;;
-	status) cmd_status ;;
+	status) shift; cmd_status "$@" ;;
+	devices) shift; cmd_devices "$@" ;;
 	set) shift; cmd_set "$@" ;;
 	option) shift; cmd_option "$@" ;;
 	uninstall) cmd_uninstall ;;

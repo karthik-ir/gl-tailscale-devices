@@ -83,6 +83,8 @@ Then open GL's admin panel and go to **Applications → Tailscale Devices**.
 
 ```sh
 ts-devices status                              # settings, health checks, devices
+ts-devices status --json                       # the same, as JSON
+ts-devices devices --json                      # known devices and their policy, as JSON
 ts-devices set AA:BB:CC:DD:EE:FF direct Laptop # or: tailscale | default
 ts-devices option default_policy direct        # change settings
 ts-devices option killswitch 1 router_direct 0
@@ -115,8 +117,10 @@ its own pieces in front of that:
   tailnet traffic instead, so it never leaks to the WAN.
 - Optional rules **5263–5264** (router direct) and **5280** (kill switch).
 
-Everything is applied by one script, `/usr/bin/ts-devices`. The web page talks
-to a small Lua RPC module that only reads state and calls that script.
+Everything is done by one script, `/usr/bin/ts-devices`: it applies the rules,
+runs the health checks and lists the devices (`status --json`, `devices --json`).
+The web page talks to a small Lua module that only passes calls to that script,
+so the logic exists once.
 
 ### What it never touches
 
@@ -149,6 +153,7 @@ that file too for a complete removal.
 | `tools/build-ui.sh` | Check and gzip the page into `files/www/views/` (needs Node.js) |
 | `tools/snapshot.sh` | Record router state, to diff before and after install |
 | `tools/rpc.sh` | Call the plugin's RPC methods from the router, for testing |
+| `tools/test-engine.sh` | Test the installed engine's JSON and exit-node states over SSH (read-only; needs `jq`) |
 
 After editing `ui/tsdevices.view.js`, run `tools/build-ui.sh` and commit both
 the source and the built `.gz`.
