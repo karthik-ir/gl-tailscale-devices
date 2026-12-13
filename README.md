@@ -145,7 +145,9 @@ that file too for a complete removal.
 | Path | What it is |
 |---|---|
 | `files/` | Files installed on the router, at their target paths |
-| `ui/tsdevices.view.js` | Source of the web page (Vue 2 render function, GL's view format) |
+| `ui/core/core.js` | The page itself: plain JavaScript, no framework, shared by every host |
+| `ui/gl/wrapper.js` | GL's wrapper: GL's title and cards, GL's RPC call and theme colours |
+| `ui/dev/harness.html` | Try the page with fake data in a browser, no router needed |
 | `pkg/` | Package scripts, the shared compatibility check and the one-line installer |
 | `tools/build-ipk.py` | Build `dist/ts-devices.ipk` and `dist/install.sh` (needs Python 3) |
 | `.github/workflows/release.yml` | CI: checks and builds on every push; a `v*` tag publishes a release |
@@ -155,8 +157,10 @@ that file too for a complete removal.
 | `tools/rpc.sh` | Call the plugin's RPC methods from the router, for testing |
 | `tools/test-engine.sh` | Test the installed engine's JSON and exit-node states over SSH (read-only; needs `jq`) |
 
-After editing `ui/tsdevices.view.js`, run `tools/build-ui.sh` and commit both
-the source and the built `.gz`.
+After editing anything in `ui/`, run `tools/build-ui.sh` and commit both the
+sources and the built `.gz` (CI checks they match). To try the page without a
+router: `python3 -m http.server` in the repo root, then open
+`/ui/dev/harness.html`.
 
 To release: push a tag such as `v0.2.0`. GitHub Actions builds the package
 and installer and publishes them, with checksums, as a GitHub release.
