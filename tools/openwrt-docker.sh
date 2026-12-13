@@ -3,7 +3,7 @@
 #
 # Two containers on a private Docker network:
 #   tsd-owrt    OpenWrt (official openwrt/rootfs image) acting as the router.
-#               eth0 = WAN (Docker's default network), eth1 = LAN (br-lan).
+#               WAN on Docker's default network, LAN (br-lan) on a private one.
 #               LuCI is published on http://127.0.0.1:8081 (user root, no password).
 #   tsd-client  a small Alpine container on the LAN, routed through tsd-owrt,
 #               so its traffic really passes the plugin's rules.
@@ -11,8 +11,10 @@
 # stands in for a Tailscale exit node: traffic sent there is counted and dropped.
 #
 #   tools/openwrt-docker.sh up [version]   start OpenWrt (default 24.10.8) and the client
-#   tools/openwrt-docker.sh install        build the package from this checkout and install it
-#   tools/openwrt-docker.sh test           engine tests plus a real routing test
+#   tools/openwrt-docker.sh install        build the package (.ipk, or .apk on 25.12+) from
+#                                          this checkout and install it with the installer
+#   tools/openwrt-docker.sh test           engine tests, firewall check, real routing,
+#                                          kill switch and device list
 #   tools/openwrt-docker.sh shell          a shell on the OpenWrt container
 #   tools/openwrt-docker.sh down           remove the containers and the network
 #
@@ -23,7 +25,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 R=tsd-owrt
 C=tsd-client
 NET=tsd-lan
-# Docker drops replies from addresses it did not assign, so the LAN keeps eth1's own
+# Docker drops replies from addresses it did not assign, so the LAN keeps its own
 LAN_IP=10.99.0.2
 CLIENT_IP=10.99.0.51
 CLIENT_MAC=02:42:aa:00:00:51
@@ -32,6 +34,14 @@ PORT=8081
 ow() { docker exec -i "$R" sh -c "$1"; }
 cl() { docker exec -i "$C" sh -c "$1"; }
 say() { printf '\n== %s\n' "$*"; }
+
+# The router's interface on a Docker network. Docker does not keep the order
+# of eth0/eth1, so go by the MAC address it gave that network.
+ifname() {
+	mac=$(docker inspect "$R" --format "{{(index .NetworkSettings.Networks \"$1\").MacAddress}}")
+	ow "for i in /sys/class/net/eth*; do [ \"\$(cat \$i/address 2>/dev/null)\" = '$mac' ] && basename \$i; done; true"
+}
+wan_if() { ow '. /etc/tsd-bench && echo $WAN_IF'; }
 
 # The official images name their platform after OpenWrt's architecture
 # (aarch64_generic, x86_64), which Docker does not match, so pull by digest.
@@ -65,15 +75,19 @@ cmd_up() {
 	docker start "$R" >/dev/null
 	sleep 6
 
-	# WAN: the address Docker gave eth0. LAN: br-lan on eth1 only.
+	# WAN: the address Docker gave it. LAN: br-lan on the LAN interface only.
 	wan=$(docker inspect "$R" --format '{{(index .NetworkSettings.Networks "bridge").IPAddress}}')
 	gw=$(docker inspect "$R" --format '{{(index .NetworkSettings.Networks "bridge").Gateway}}')
+	wan_if=$(ifname bridge)
+	lan_if=$(ifname "$NET")
+	[ -n "$wan_if" ] && [ -n "$lan_if" ] || { echo "cannot find the router's interfaces" >&2; exit 1; }
+	ow "echo WAN_IF=$wan_if > /etc/tsd-bench"
 	ow "
 		br=\$(uci show network | grep \"name='br-lan'\" | cut -d. -f2)
-		uci -q delete network.\$br.ports; uci add_list network.\$br.ports=eth1
+		uci -q delete network.\$br.ports; uci add_list network.\$br.ports=$lan_if
 		uci set network.lan.ipaddr=$LAN_IP; uci set network.lan.netmask=255.255.255.0
 		uci -q delete network.wan; uci -q delete network.wan6
-		uci set network.wan=interface; uci set network.wan.device=eth0; uci set network.wan.proto=static
+		uci set network.wan=interface; uci set network.wan.device=$wan_if; uci set network.wan.proto=static
 		uci set network.wan.ipaddr=$wan; uci set network.wan.netmask=255.255.0.0
 		uci set network.wan.gateway=$gw; uci add_list network.wan.dns=1.1.1.1
 		uci commit network; /etc/init.d/network restart"
@@ -104,20 +118,15 @@ cmd_up() {
 
 cmd_install() {
 	say "build and install the package"
-	tmp=$(mktemp -d)
-	trap 'rm -rf "$tmp"' EXIT
+	python3 "$ROOT/tools/build-ipk.py" 0.0.0-docker >/dev/null  # also builds install.sh
 	if ow 'command -v opkg' >/dev/null; then
-		python3 "$ROOT/tools/build-ipk.py" 0.0.0-docker >/dev/null
-		for f in ts-devices.ipk ts-devices.ipk.sha256 install.sh; do docker cp "$ROOT/dist/$f" "$R:/tmp/$f"; done
-		ow 'TSD_FORCE=1 TSD_IPK=/tmp/ts-devices.ipk sh /tmp/install.sh 2>&1 | grep -v -e ^Updating -e ^Database'
+		pkg=ts-devices.ipk
 	else
-		# apk-based OpenWrt (25.12+): no .apk build yet, copy the files instead
-		COPYFILE_DISABLE=1 tar -C "$ROOT/files" -cf "$tmp/files.tar" .
-		docker cp "$tmp/files.tar" "$R:/tmp/files.tar"
-		ow 'cd / && tar -xf /tmp/files.tar && rm /tmp/files.tar &&
-			/etc/init.d/ts-devices enable && /etc/init.d/ts-devices restart &&
-			sh /usr/share/ts-devices/deploy.sh deploy'
+		pkg=ts-devices.apk
+		"$ROOT/tools/build-apk.sh" "0.0.0_git$(date +%s)" >/dev/null
 	fi
+	for f in $pkg $pkg.sha256 install.sh; do docker cp "$ROOT/dist/$f" "$R:/tmp/$f"; done
+	ow "TSD_PKG=/tmp/$pkg sh /tmp/install.sh 2>&1 | grep -v -e ^Updating -e ^Database"
 }
 
 # Tailscale's routing for an exit node, faked as tailscaled sets it up: table 52
@@ -128,9 +137,10 @@ cmd_install() {
 # A test-only nft table counts the client's forwarded packets per way out,
 # ahead of the firewall.
 fake_tailscale() {
+	wan=$(wan_if)
 	ow "ip link show tailscale0 >/dev/null 2>&1 || { ip link add tailscale0 type dummy && ip link set tailscale0 up; }
 		ip route replace default dev tailscale0 table 52
-		for n in 127.0.0.0/8 10.99.0.0/24 \$(ip -4 route show dev eth0 scope link | cut -d' ' -f1); do
+		for n in 127.0.0.0/8 10.99.0.0/24 \$(ip -4 route show dev $wan scope link | cut -d' ' -f1); do
 			ip route replace throw \$n table 52
 		done
 		ip rule show pref 5270 | grep -q . || ip rule add pref 5270 lookup 52
@@ -139,7 +149,7 @@ table inet tsd_test {
 	chain count {
 		type filter hook forward priority filter - 10; policy accept;
 		ip saddr $CLIENT_IP oifname \"tailscale0\" counter
-		ip saddr $CLIENT_IP oifname \"eth0\" counter
+		ip saddr $CLIENT_IP oifname \"$wan\" counter
 	}
 }
 EOF"
@@ -147,8 +157,8 @@ EOF"
 
 # packets the client has sent out through tailscale0 and through the WAN so far
 counts() {
-	ow 'nft list chain inet tsd_test count' | awk '/oifname "tailscale0"/{for(i=1;i<=NF;i++) if($i=="packets") t=$(i+1)}
-		/oifname "eth0"/{for(i=1;i<=NF;i++) if($i=="packets") w=$(i+1)} END{print t+0, w+0}'
+	ow 'nft list chain inet tsd_test count' | awk '/oifname "tailscale0"/{for(i=1;i<=NF;i++) if($i=="packets") t=$(i+1); next}
+		/oifname/{for(i=1;i<=NF;i++) if($i=="packets") w=$(i+1)} END{print t+0, w+0}'
 }
 
 # Where does the client's traffic go now, and does the internet answer?
@@ -159,27 +169,66 @@ probe() {
 	set -- "$@" $(counts)
 	if [ "$3" -gt "$1" ] && [ "$4" -eq "$2" ]; then via=tailscale0
 	elif [ "$4" -gt "$2" ] && [ "$3" -eq "$1" ]; then via=wan
-	else via="both or neither ($1>$3 ts, $2>$4 wan)"; fi
+	elif [ "$3" -eq "$1" ] && [ "$4" -eq "$2" ]; then via=nowhere
+	else via="both ($1>$3 ts, $2>$4 wan)"; fi
 	echo "$via, $a"
 }
 
+status() { ow 'ts-devices status --json' | jq -r "$1"; }
+fail=0
+is() { # is <name> <got> <wanted>
+	if [ "$2" = "$3" ]; then echo "  ok    $1: $2"; else echo "  FAIL  $1: $2 (wanted $3)"; fail=1; fi
+}
+
 cmd_test() {
+	command -v jq >/dev/null || { echo "jq is needed on this machine" >&2; exit 2; }
 	say "engine tests"
-	TSD_RUN="docker exec -i $R sh -c" "$ROOT/tools/test-engine.sh" || true
+	TSD_RUN="docker exec -i $R sh -c" "$ROOT/tools/test-engine.sh" || fail=1
+
+	# Stock OpenWrt has no firewall zone for tailscale0. The plugin only reads
+	# the firewall: it reports the gap, and here we set the zone up the way a
+	# user would (an interface on tailscale0, a zone with masquerading, a
+	# forwarding from lan).
+	say "firewall: zone for tailscale0"
+	if ! ow 'uci -q get firewall.tsd_test_ts >/dev/null'; then
+		is "reported missing" "$(status .health.firewall_ok)" false
+		ow 'uci set network.tsd_test_ts=interface; uci set network.tsd_test_ts.proto=none
+			uci set network.tsd_test_ts.device=tailscale0; uci commit network
+			uci set firewall.tsd_test_ts=zone; uci set firewall.tsd_test_ts.name=tailscale
+			uci add_list firewall.tsd_test_ts.network=tsd_test_ts; uci set firewall.tsd_test_ts.masq=1
+			uci set firewall.tsd_test_ts.input=REJECT; uci set firewall.tsd_test_ts.output=ACCEPT
+			uci set firewall.tsd_test_ts.forward=REJECT
+			uci set firewall.tsd_test_ts_fwd=forwarding; uci set firewall.tsd_test_ts_fwd.src=lan
+			uci set firewall.tsd_test_ts_fwd.dest=tailscale; uci commit firewall
+			/etc/init.d/network reload; /etc/init.d/firewall reload' >/dev/null 2>&1
+		sleep 3
+	fi
+	is "reported present" "$(status .health.firewall_ok)" true
 
 	say "routing: does the client's traffic go where its switch says?"
 	fake_tailscale
-	fail=0
 	expect() { # expect <policy> <result>
 		ow "ts-devices -q set $CLIENT_MAC $1"
-		got=$(probe)
-		if [ "$got" = "$2" ]; then echo "  ok    $1 -> $got"; else echo "  FAIL  $1 -> $got (wanted $2)"; fail=1; fi
+		is "$1" "$(probe)" "$2"
 	}
 	expect direct "wan, answered"
 	expect tailscale "tailscale0, no answer"
 	expect direct "wan, answered"
+
+	say "kill switch: the exit node's route goes away"
+	ow "ts-devices -q set $CLIENT_MAC tailscale; ip route del default dev tailscale0 table 52"
+	is "off: Tailscale devices fall back to the WAN" "$(probe)" "wan, answered"
+	ow 'ts-devices -q option killswitch 1'
+	is "on: Tailscale devices are blocked" "$(probe)" "nowhere, no answer"
+	ow 'ts-devices -q option killswitch 0'
+	fake_tailscale
 	ow "ts-devices -q set $CLIENT_MAC default"
-	[ $fail = 0 ] && echo "routing tests passed" || { echo "routing tests FAILED"; exit 1; }
+
+	say "device list"
+	dev=$(ow 'ts-devices devices --json' | jq -c --arg m "$CLIENT_MAC" '.devices[] | select(.mac == ($m|ascii_upcase)) | {ip, online}')
+	is "LAN client listed, online" "$dev" "{\"ip\":\"$CLIENT_IP\",\"online\":true}"
+
+	[ $fail = 0 ] && echo "all docker tests passed" || { echo "docker tests FAILED"; exit 1; }
 }
 
 cmd_down() {

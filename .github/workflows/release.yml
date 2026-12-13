@@ -1,8 +1,9 @@
 name: build
 
 # Every push and pull request: check the scripts and build the package.
-# A version tag (v1.2.3): also publish a GitHub release with the package,
-# the one-line installer and their SHA-256 checksums.
+# A version tag (v1.2.3): also publish a GitHub release with the packages
+# (.ipk for opkg, .apk for OpenWrt 25.12+), the one-line installer and their
+# SHA-256 checksums.
 on:
   push:
     branches: [main]
@@ -36,16 +37,20 @@ jobs:
       - name: Check the built web page matches its sources
         run: tools/build-ui.sh --check
 
-      - name: Build package
+      - name: Build packages
         run: |
           if [ "${GITHUB_REF_TYPE}" = tag ]; then
             VERSION=${GITHUB_REF_NAME#v}
+            APK_VERSION=$VERSION
           else
             VERSION=0.0.0-dev.$(git rev-parse --short HEAD)
+            # apk versions allow no free text: 0.0.0_git<commit time>
+            APK_VERSION=0.0.0_git$(git log -1 --format=%ct)
           fi
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python3 tools/build-ipk.py "$VERSION"
+          tools/build-apk.sh "$APK_VERSION"
           sh -n dist/install.sh
-          (cd dist && sha256sum -c ts-devices.ipk.sha256 install.sh.sha256)
+          (cd dist && sha256sum -c ts-devices.ipk.sha256 ts-devices.apk.sha256 install.sh.sha256)
 
       - uses: actions/upload-artifact@v4
         with:
@@ -77,5 +82,5 @@ jobs:
           curl -fsSL -o /tmp/tsd-install.sh https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/install.sh && sh /tmp/tsd-install.sh
           \`\`\`
 
-          Or install the package directly: \`opkg install ts-devices.ipk\`. Checksums are in the \`.sha256\` files." \
+          Or install a package directly: \`opkg install ts-devices.ipk\`, or on OpenWrt 25.12 and newer \`apk add --allow-untrusted ts-devices.apk\`. Checksums are in the \`.sha256\` files." \
             --generate-notes

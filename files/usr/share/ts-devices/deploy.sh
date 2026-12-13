@@ -17,10 +17,14 @@ luci/acl.json /usr/share/rpcd/acl.d/luci-app-ts-devices.json 0644
 luci/menu.json /usr/share/luci/menu.d/luci-app-ts-devices.json 0644
 luci/view.js /www/luci-static/resources/view/ts-devices/devices.js 0644"
 LUCI_VIEW_DIR=/www/luci-static/resources/view/ts-devices
+# rpcd's plugin directory only exists once some package puts a plugin there
+# (stock OpenWrt has none); remember if we made it, to remove it again
+RPCD_DIR=/usr/libexec/rpcd
+MADE_RPCD_DIR=/usr/share/ts-devices/made-rpcd-dir
 
 has_gl() { [ -d /usr/lib/oui-httpd/rpc ] && [ -d /usr/share/oui/menu.d ] && [ -d /www/views ]; }
 has_luci() { [ -d /usr/share/luci/menu.d ] && [ -d /www/luci-static/resources/view ] &&
-	[ -d /usr/libexec/rpcd ] && [ -d /usr/share/rpcd/acl.d ]; }
+	[ -x /sbin/rpcd ] && [ -d /usr/share/rpcd/acl.d ]; }
 
 # copy through a temporary name so a page is never half written
 put() { mkdir -p "$(dirname "$2")" && cp "$STAGE/$1" "$2.ts-new" && chmod "$3" "$2.ts-new" && mv "$2.ts-new" "$2"; }
@@ -44,13 +48,18 @@ case "$1" in
 	deploy)
 		hosts=
 		if has_gl; then each "$GL_MAP" put && reload_gl && hosts="$hosts GL"; fi
-		if has_luci; then each "$LUCI_MAP" put && reload_luci && hosts="$hosts LuCI"; fi
+		if has_luci; then
+			[ -d $RPCD_DIR ] || { mkdir -p $RPCD_DIR && : > $MADE_RPCD_DIR; }
+			each "$LUCI_MAP" put && reload_luci && hosts="$hosts LuCI"
+		fi
 		echo "ts-devices: pages installed for:${hosts:- no admin UI found}"
 		;;
 	undeploy)
 		each "$GL_MAP" drop
 		each "$LUCI_MAP" drop
 		rmdir $LUCI_VIEW_DIR 2>/dev/null
+		[ -f $MADE_RPCD_DIR ] && rmdir $RPCD_DIR 2>/dev/null
+		rm -f $MADE_RPCD_DIR
 		reload_gl
 		reload_luci
 		;;

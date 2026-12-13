@@ -3,6 +3,6 @@
 
 rm -rf /var/run/ts-devices
 rm -f /var/lock/ts-devices.lock
-# opkg leaves the (now empty) directories it created for the plugin
+# the package manager may leave the (now empty) directories of the plugin
 rm -rf /usr/share/ts-devices
 exit 0

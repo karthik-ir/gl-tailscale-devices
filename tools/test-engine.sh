@@ -24,6 +24,7 @@ echo "status --json"
 r 'ts-devices status --json' > "$S"
 check "is valid JSON" "jq -e . '$S'"
 check "has the settings and health fields" "jq -e '(.enabled|type==\"boolean\") and (.default_policy|type==\"string\") and (.healthy|type==\"boolean\") and (.warnings|type==\"array\") and (.health.rules|type==\"array\") and (.health.exit_node.state|type==\"string\")' '$S'"
+check "says which firmware and the firewall check" "jq -e '(.host==\"gl\" or .host==\"openwrt\") and (.health.firewall_ok|type==\"boolean\") and (.health.exit_node.where|type==\"string\")' '$S'"
 
 echo "devices --json"
 r 'ts-devices devices --json' > "$D"
@@ -63,7 +64,7 @@ exec $REAL "\$@"
 U
 cat > /tmp/tsd-fake/pidof <<'U'
 #!/bin/sh
-[ "$1" = tailscaled ] && { echo 1; exit 0; }
+[ "$1" = tailscaled ] && { [ "${FK_PID:-1}" = 1 ] && echo 1; exit $((1 - ${FK_PID:-1})); }
 exec /bin/pidof "$@"
 U
 cat > /tmp/tsd-fake/tailscale <<'U'
@@ -71,24 +72,33 @@ cat > /tmp/tsd-fake/tailscale <<'U'
 case "$FK_TS" in
  empty) exit 1;;
  conn) echo '{"BackendState":"Starting"}';;
- down) echo '{"BackendState":"Running","ExitNodeStatus":{"ID":"abc","Online":false},"Peer":{"k":{"ID":"abc","HostName":"my \"node\""}}}';;
- up) echo '{"BackendState":"Running","ExitNodeStatus":{"ID":"abc","Online":true},"Peer":{"k":{"ID":"abc","HostName":"gw"}}}';;
+ noexit) echo '{"BackendState":"Running","Peer":{}}';;
+ down) echo '{"BackendState":"Running","ExitNodeStatus":{"ID":"abc","Online":false,"TailscaleIPs":["100.64.0.1/32","fd7a::1/128"]},"Peer":{"k":{"ID":"abc","HostName":"my \"node\""}}}';;
+ up) echo '{"BackendState":"Running","ExitNodeStatus":{"ID":"abc","Online":true,"TailscaleIPs":["100.64.0.1/32","fd7a::1/128"]},"Peer":{"k":{"ID":"abc","HostName":"gw"}}}';;
 esac
 U
 chmod +x /tmp/tsd-fake/*
-for v in "FK_EN=0" "FK_IP=" "FK_TS=empty" "FK_TS=conn" "FK_TS=down" "FK_TS=up"; do
-	echo "$v $(env "$v" PATH=/tmp/tsd-fake:$PATH ts-devices status --json | tr -d '\n' | jsonfilter -e '@.health.exit_node.state' -e '@.health.exit_node.name')" | tr '\n' ' '; echo
+for v in "FK_EN=0" "FK_PID=0" "FK_IP=" "FK_TS=noexit" "FK_TS=empty" "FK_TS=conn" "FK_TS=down" "FK_TS=up"; do
+	echo "$v $(env "$v" PATH=/tmp/tsd-fake:$PATH ts-devices status --json | tr -d '\n' |
+		jsonfilter -e '@.health.exit_node.state' -e '@.health.exit_node.ip' -e '@.health.exit_node.name')" | tr '\n' ' '; echo
 done
 rm -rf /tmp/tsd-fake
 REMOTE
 OUT=$(r 'sh -s' < "$T")
 echo "$OUT" | sed 's/^/        /'
-want() { echo "$OUT" | grep -q "^$1 $2" && echo "  ok    $3" || { echo "  FAIL  $3"; FAIL=1; }; }
-want FK_EN=0 off "Tailscale switched off"
-want FK_IP= no_exit_node "no exit node chosen"
+want() { echo "$OUT" | grep -qE "^$1 $2" && echo "  ok    $3" || { echo "  FAIL  $3"; FAIL=1; }; }
+if r '[ -f /etc/glversion ]'; then
+	# GL: Tailscale's switch and the exit node come from GL's settings
+	want FK_EN=0 off "Tailscale switched off"
+	want FK_IP= no_exit_node "no exit node chosen"
+else
+	# plain OpenWrt: from Tailscale itself (its service enabled or not)
+	want FK_PID=0 '(off|not_running)' "tailscaled not running"
+	want FK_TS=noexit no_exit_node "no exit node chosen"
+fi
 want FK_TS=empty no_answer "Tailscale gives no answer"
 want FK_TS=conn not_ready "Tailscale still connecting"
-want FK_TS=down 'offline my "node"' "exit node offline (name with quotes survives)"
-want FK_TS=up 'online gw' "exit node online"
+want FK_TS=down 'offline 100.64.0.1 my "node"' "exit node offline (name with quotes survives)"
+want FK_TS=up 'online 100.64.0.1 gw' "exit node online"
 
 [ $FAIL = 0 ] && echo "all tests passed" || { echo "FAILED"; exit 1; }
